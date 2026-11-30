@@ -118,14 +118,24 @@ type ListSavedContentArgs struct {
 }
 
 // writeTools 是会操作账号的工具：发帖、评论、回复、点赞、收藏、登出。
-// 本机服务没有认证，所以不提供它们（FLY-6413）；发帖走受控的 guarded provider。
+// 只有带写操作凭据的请求能用它们（FLY-6413）。
 var writeTools = []string{
 	"publish_content", "publish_with_video", "post_comment_to_feed",
 	"reply_comment_in_feed", "like_feed", "favorite_feed", "delete_cookies",
 }
 
-// InitMCPServer 初始化 MCP Server
-func InitMCPServer(appServer *AppServer) *mcp.Server {
+// InitMCPServer 初始化两个 MCP Server：readOnly 去掉 writeTools，full 带全部工具。
+func InitMCPServer(appServer *AppServer) (readOnly, full *mcp.Server) {
+	readOnly = newMCPServer(appServer)
+	readOnly.RemoveTools(writeTools...)
+	full = newMCPServer(appServer)
+
+	logrus.Info("MCP Server initialized with official SDK")
+
+	return readOnly, full
+}
+
+func newMCPServer(appServer *AppServer) *mcp.Server {
 	// 创建 MCP Server
 	server := mcp.NewServer(
 		&mcp.Implementation{
@@ -137,9 +147,6 @@ func InitMCPServer(appServer *AppServer) *mcp.Server {
 
 	// 注册所有工具
 	registerTools(server, appServer)
-	server.RemoveTools(writeTools...)
-
-	logrus.Info("MCP Server initialized with official SDK")
 
 	return server
 }

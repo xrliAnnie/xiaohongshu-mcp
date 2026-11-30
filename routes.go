@@ -24,16 +24,29 @@ func setupRoutes(appServer *AppServer) *gin.Engine {
 	router.GET("/health", healthHandler)
 
 	// MCP 端点 - 使用官方 SDK 的 Streamable HTTP Handler
-	mcpHandler := mcp.NewStreamableHTTPHandler(
-		func(r *http.Request) *mcp.Server {
-			return appServer.mcpServer
-		},
+	// SDK 只在新建会话时调用 getServer，之后按 Mcp-Session-Id 直接进会话。所以两个 server
+	// 各用一个 handler（会话表互不相通），每个请求按自己带的凭据选 handler：
+	// 带凭据建的会话离开凭据就查不到，匿名会话事后带上凭据也不会升级。
+	readOnlyHandler := newMCPHandler(appServer.mcpServer)
+	fullHandler := newMCPHandler(appServer.fullMCPServer)
+	mcpEndpoint := gin.WrapF(func(w http.ResponseWriter, r *http.Request) {
+		if carriesWriteToken(r, appServer.writeToken) {
+			fullHandler.ServeHTTP(w, r)
+			return
+		}
+		readOnlyHandler.ServeHTTP(w, r)
+	})
+	router.Any("/mcp", mcpEndpoint)
+	router.Any("/mcp/*path", mcpEndpoint)
+
+	return router
+}
+
+func newMCPHandler(server *mcp.Server) http.Handler {
+	return mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{
 			JSONResponse: true, // 支持 JSON 响应
 		},
 	)
-	router.Any("/mcp", gin.WrapH(mcpHandler))
-	router.Any("/mcp/*path", gin.WrapH(mcpHandler))
-
-	return router
 }
