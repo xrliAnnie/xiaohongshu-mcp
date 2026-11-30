@@ -22,7 +22,6 @@ import (
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/pkg/downloader"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -261,7 +260,7 @@ func newMediaStore(inbox, root string) *mediaStore {
 		return store
 	}
 	store.inbox = filepath.Clean(inbox)
-	fd, err := unix.Open(store.inbox, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openInbox(store.inbox)
 	if err != nil {
 		logrus.Errorf("交接目录打不开，本地图片和视频不能发: %v", err)
 		return store
@@ -335,23 +334,11 @@ func (m *mediaStore) copyFromInbox(ctx context.Context, name, destination string
 	if m.inboxFD < 0 {
 		return copied, errors.New("交接目录打不开")
 	}
-	// O_NOFOLLOW 拒绝符号链接；O_NONBLOCK 让 FIFO 也立即返回。
-	fd, err := unix.Openat(m.inboxFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	source, err := openInboxFile(m.inboxFD, name)
 	if err != nil {
-		return copied, errors.Wrap(err, "打不开（不能是链接）")
+		return copied, err
 	}
-	source := os.NewFile(uintptr(fd), name)
 	defer source.Close()
-	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
-		return copied, err
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
-		return copied, errors.New("不是普通文件")
-	}
-	if err := unix.SetNonblock(fd, false); err != nil {
-		return copied, err
-	}
 	target, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return copied, err
@@ -398,12 +385,27 @@ func refusal(text string) *MCPToolResult {
 	return &MCPToolResult{Content: []MCPContent{{Type: "text", Text: text}}, IsError: true}
 }
 
+// 笔记、评论、用户 ID 原样拼进浏览器地址和页面选择器。只有这些字符时，
+// 推送和记录里显示的目标才一定就是执行的目标。
+var platformID = regexp.MustCompile(`^[0-9A-Za-z_-]*$`)
+
 // admit 决定这次写能不能执行。返回非 nil 的 *MCPToolResult 表示拒绝：没执行，也不记 thread。
 func (g *writeGate) admit(ctx context.Context, spec writeSpec) (*writeTicket, *MCPToolResult) {
-	if window := g.activeWindow(); window != nil {
+	for _, id := range []string{spec.FeedID, spec.CommentID, spec.UserID} {
+		if !platformID.MatchString(id) {
+			return nil, refusal("没有执行：笔记、评论、用户 ID 只能是字母、数字、- 和 _")
+		}
+	}
+	if g.activeWindow() != nil {
 		media, err := g.media.stage(ctx, newRequestID(), spec.mediaInputs(), false)
 		if err != nil {
 			return nil, refusal("没有执行：" + err.Error())
+		}
+		// 复制媒体要时间：开始执行的这一刻窗口还得开着。
+		window := g.activeWindow()
+		if window == nil {
+			media.remove()
+			return nil, refusal("准备期间写窗口关了，没有执行（窗口外的写直接拒绝，没有发推送）")
 		}
 		return &writeTicket{gate: g, spec: spec, media: media, window: window}, nil
 	}

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package browser
 
 // 浏览器进程和两根管道的持有者。寿命跟着调用方的 context：

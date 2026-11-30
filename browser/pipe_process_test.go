@@ -1,3 +1,5 @@
+//go:build !windows
+
 package browser
 
 // 管道进程：fd 3/4 交接、整组杀、调用方 context 结束即停；不起真 Chromium。

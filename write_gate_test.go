@@ -648,15 +648,6 @@ func TestWriteGateStateFileSurvivesRestart(t *testing.T) {
 		r.openAndWaitPush("first open")
 	})
 
-	t.Run("unreadable state file waits the worst case", func(t *testing.T) {
-		r := newRig(t, rigOptions{})
-		if err := os.WriteFile(r.statePath, []byte("{broken"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		start := r.clock.Now()
-		r.restart()
-		assertHeldUntil(t, r, start.Add(80*time.Second+2*time.Minute))
-	})
 }
 
 func TestWriteGateNoPushWithoutTheStateWrite(t *testing.T) {

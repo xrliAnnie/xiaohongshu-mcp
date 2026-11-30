@@ -38,15 +38,12 @@ const (
 	// 推送发出去却没批准，之后 2 分钟内不再推送。
 	pushCooldown = 2 * time.Minute
 	pollInterval = time.Second
-	// 状态文件读不出时按最坏情况等：任何一次推送写下的时刻都不晚于它。
-	worstCaseHold = pushSendWindow + pushLifetime + pushCooldown
 )
 
 const (
 	windowActions   = "发帖、发视频、评论、回复评论、点赞、取消点赞、收藏、取消收藏、退出登录（删除登录 cookie，之后要重新扫码）"
 	unnamedCaller   = "未说明"
 	maxInitiator    = 32
-	maxWindowBody   = 4096
 	refusedNoWindow = "写窗口没开（窗口外的写直接拒绝，没有发推送）。要开窗口，请让 Raya 开小红书写窗口，她在手机上批准。"
 )
 
@@ -137,6 +134,7 @@ func newWriteGate(config gateConfig) *writeGate {
 	return gate
 }
 
+// loadState 读启动前写下的“在此之前不推送”。读不出按没有处理：下一次推送前反正要重写它。
 func (g *writeGate) loadState() {
 	if g.statePath == "" {
 		return
@@ -153,13 +151,12 @@ func (g *writeGate) loadState() {
 	if err == nil && state.NoPushUntil != "" {
 		until, err = time.Parse(time.RFC3339Nano, state.NoPushUntil)
 	}
-	now := g.clock.Now()
 	if err != nil {
-		until = now.Add(worstCaseHold)
-		logrus.Errorf("写窗口状态文件读不出，到 %s 之前不推送: %v", until.Format(time.RFC3339), err)
+		logrus.Errorf("写窗口状态文件读不出: %v", err)
+		return
 	}
 	g.savedHold = until
-	if until.After(now) {
+	if until.After(g.clock.Now()) {
 		g.holdUntil = until
 	}
 }
@@ -217,7 +214,21 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// 改名也要落盘，断电后才不会读回旧状态。
+	return syncDirectory(filepath.Dir(path))
+}
+
+// 测试用来观察和模拟目录同步。
+var syncDirectory = func(dir string) error {
+	handle, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer handle.Close()
+	return handle.Sync()
 }
 
 func newRequestID() string {
@@ -238,9 +249,10 @@ const (
 )
 
 type pushResult struct {
-	outcome pushOutcome
-	reason  string
-	endBy   time.Time // 推送最晚结束的时刻
+	outcome    pushOutcome
+	reason     string
+	endBy      time.Time // 推送最晚结束的时刻
+	approvedAt time.Time // 读到批准的时刻；窗口从这里算
 }
 
 func (g *writeGate) sleep(ctx context.Context, d time.Duration) bool {
@@ -295,13 +307,17 @@ func (g *writeGate) runPush(ctx context.Context, pushType, pushInfo string) push
 	for {
 		started := g.clock.Now()
 		decision, err := g.duo.Status(statusCtx, txid)
+		now := g.clock.Now()
 		switch {
 		case err != nil:
 			return unknown(err.Error())
 		case ctx.Err() != nil:
 			return unknown("调用方取消了这次请求")
+		case !now.Before(endBy):
+			// 过了推送最晚结束的时刻才处理到结果（例如机器睡过去了），不再认。
+			return unknown("推送过期之后才读到结果")
 		case decision == duoApproved:
-			return pushResult{outcome: pushApproved, reason: "已批准"}
+			return pushResult{outcome: pushApproved, reason: "已批准", approvedAt: now}
 		case decision == duoDenied:
 			return pushResult{outcome: pushDenied, reason: "没有批准（被拒绝或超时）"}
 		}
@@ -325,7 +341,7 @@ func (g *writeGate) finishPush(request *pushRequest, result pushResult) (cancell
 		cancelled = request.cancelled
 		g.pending = nil
 		if !cancelled && request.kind == pushForWindow {
-			record = g.openLocked(request)
+			record = g.openLocked(request, result.approvedAt)
 		}
 		g.mu.Unlock()
 		g.sendRecord(record)
@@ -363,10 +379,10 @@ func (g *writeGate) finishPush(request *pushRequest, result pushResult) (cancell
 	return cancelled
 }
 
-func (g *writeGate) openLocked(request *pushRequest) string {
+func (g *writeGate) openLocked(request *pushRequest, approvedAt time.Time) string {
 	window := &openWindow{
 		id:        request.id,
-		expiresAt: g.clock.Now().Add(time.Duration(request.minutes) * time.Minute),
+		expiresAt: approvedAt.Add(time.Duration(request.minutes) * time.Minute),
 		minutes:   request.minutes,
 		initiator: request.initiator,
 	}
@@ -513,7 +529,7 @@ func parseWindowRequest(body io.Reader) (windowRequest, error) {
 	request := windowRequest{initiator: unnamedCaller}
 	data, err := io.ReadAll(body)
 	if err != nil {
-		return request, errors.New("请求体读不出或太大")
+		return request, errors.New("请求体读不出")
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return request, nil
@@ -556,7 +572,7 @@ func (g *writeGate) reply(c *gin.Context, status int, view windowView, problem s
 }
 
 func (g *writeGate) readRequest(c *gin.Context) (windowRequest, bool) {
-	request, err := parseWindowRequest(http.MaxBytesReader(c.Writer, c.Request.Body, maxWindowBody))
+	request, err := parseWindowRequest(c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return request, false

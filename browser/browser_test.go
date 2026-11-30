@@ -1,3 +1,5 @@
+//go:build !windows
+
 package browser
 
 // T17：启动参数、-bin 时不下载、子进程不回 CDP 时 context 到期即收场。用假子进程，不起真 Chromium。

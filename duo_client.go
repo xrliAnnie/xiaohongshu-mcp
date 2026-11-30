@@ -46,8 +46,6 @@ type duoError string
 
 func (e duoError) Error() string { return "duo: " + string(e) }
 
-const duoMaxResponse = 65536
-
 var duoTxidPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,128}$`)
 
 type duoAuthClient struct {
@@ -150,7 +148,7 @@ func (c *duoAuthClient) call(ctx context.Context, method, path string, params ma
 	if response.StatusCode != http.StatusOK {
 		return nil, duoError(fmt.Sprintf("http_%d", response.StatusCode))
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, duoMaxResponse+1))
+	data, err := io.ReadAll(response.Body)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, duoError("timeout")
@@ -161,7 +159,7 @@ func (c *duoAuthClient) call(ctx context.Context, method, path string, params ma
 		Stat     string         `json:"stat"`
 		Response map[string]any `json:"response"`
 	}
-	if len(data) > duoMaxResponse || json.Unmarshal(data, &reply) != nil || reply.Stat != "OK" || reply.Response == nil {
+	if json.Unmarshal(data, &reply) != nil || reply.Stat != "OK" || reply.Response == nil {
 		return nil, duoError("provider_format")
 	}
 	return reply.Response, nil
