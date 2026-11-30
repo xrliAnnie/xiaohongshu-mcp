@@ -400,16 +400,30 @@ func TestLocalAccessLoadWriteToken(t *testing.T) {
 	if token, err := loadWriteToken(""); token != "" || err != nil {
 		t.Errorf("no path: token set = %v, err = %v; want read-only without error", token != "", err)
 	}
+	if token, err := loadWriteToken(filepath.Join(t.TempDir(), "absent")); token != "" || err != nil {
+		t.Errorf("no token file: token set = %v, err = %v; want read-only without error", token != "", err)
+	}
 	if token, err := loadWriteToken(file(testWriteToken + "\n")); token != testWriteToken || err != nil {
 		t.Errorf("file with newline: matches = %v, err = %v", token == testWriteToken, err)
 	}
 	for name, path := range map[string]string{
-		"missing file": filepath.Join(t.TempDir(), "absent"),
-		"blank file":   file(" \n"),
+		"unreadable path": t.TempDir(), // 目录：存在但读不出内容
+		"blank file":      file(" \n"),
 	} {
 		if token, err := loadWriteToken(path); token != "" || err == nil {
 			t.Errorf("%s: token set = %v, err = %v; want an error and no token", name, token != "", err)
 		}
+	}
+}
+
+// 只核对路径本身，不读取：默认位置上可能是真实凭据。
+func TestLocalAccessDefaultWriteTokenFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	want := filepath.Join(home, ".config", "xiaohongshu-mcp", "write-token")
+	if got := defaultWriteTokenFile(); got != want {
+		t.Errorf("default write token file = %q, want %q", got, want)
 	}
 }
 

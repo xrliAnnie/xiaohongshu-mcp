@@ -19,7 +19,7 @@ func main() {
 	flag.BoolVar(&headless, "headless", true, "是否无头模式")
 	flag.StringVar(&binPath, "bin", "", "浏览器二进制文件路径")
 	flag.StringVar(&port, "port", ":18060", "端口")
-	flag.StringVar(&writeTokenFile, "write-token-file", "", "写操作凭据文件（权限 0600）；不设则只提供读工具")
+	flag.StringVar(&writeTokenFile, "write-token-file", defaultWriteTokenFile(), "写操作凭据文件（权限 0600）；文件不存在时只提供读工具")
 	flag.Parse()
 
 	if len(binPath) == 0 {
