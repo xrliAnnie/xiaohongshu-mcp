@@ -1,6 +1,6 @@
 package main
 
-// FLY-6437 代码评审第 1 轮（R1-3、R1-4、R1-6、R1-8）。
+// FLY-6437 代码评审第 1、2 轮（R1-3、R1-4、R1-6、R1-8、R2-1）。
 
 import (
 	"io"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // R1-3：媒体复制期间窗口关了或到期，这次写还没开始执行，不能执行。
@@ -171,4 +173,26 @@ func TestWriteGateHasNoUnplannedRefusals(t *testing.T) {
 			t.Fatalf("decision %v err %v", decision, err)
 		}
 	})
+}
+
+// R2-1：开关窗接口和两个 MCP 入口用同一个请求体上限（go-sdk 默认值），超了回 413。
+func TestWriteWindowRoutesShareTheMCPBodyLimit(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	// 正好 size 字节的合法请求体。
+	body := func(size int) string {
+		const open, end = `{"initiator":"Raya"`, `}`
+		return open + strings.Repeat(" ", size-len(open)-len(end)) + end
+	}
+	over := body(mcp.DefaultMaxRequestBodyBytes + 1)
+	for _, path := range []string{"/write-window/open", "/write-window/close"} {
+		if reply := r.window(http.MethodPost, path, over); reply.Status != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s: status = %d (%s)", path, reply.Status, reply.Error)
+		}
+	}
+	if reply := r.status(); reply.State != "closed" || reply.PendingID != nil {
+		t.Errorf("an oversized body changed the window: %+v", reply)
+	}
+	if reply := r.closeRequest(body(mcp.DefaultMaxRequestBodyBytes)); reply.Status != http.StatusOK {
+		t.Errorf("a body at the limit: status = %d (%s)", reply.Status, reply.Error)
+	}
 }

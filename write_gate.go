@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 )
@@ -529,7 +530,7 @@ func parseWindowRequest(body io.Reader) (windowRequest, error) {
 	request := windowRequest{initiator: unnamedCaller}
 	data, err := io.ReadAll(body)
 	if err != nil {
-		return request, errors.New("请求体读不出")
+		return request, errors.Wrap(err, "请求体读不出")
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return request, nil
@@ -572,9 +573,16 @@ func (g *writeGate) reply(c *gin.Context, status int, view windowView, problem s
 }
 
 func (g *writeGate) readRequest(c *gin.Context) (windowRequest, bool) {
-	request, err := parseWindowRequest(c.Request.Body)
+	// 和两个 MCP 入口同一个请求体上限（go-sdk 默认值），超了回 413。
+	limited := http.MaxBytesReader(c.Writer, c.Request.Body, mcp.DefaultMaxRequestBodyBytes)
+	request, err := parseWindowRequest(limited)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		status := http.StatusBadRequest
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
 		return request, false
 	}
 	return request, true
