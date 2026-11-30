@@ -24,20 +24,17 @@ func setupRoutes(appServer *AppServer) *gin.Engine {
 	router.GET("/health", healthHandler)
 
 	// MCP 端点 - 使用官方 SDK 的 Streamable HTTP Handler
-	// SDK 只在新建会话时调用 getServer，之后按 Mcp-Session-Id 直接进会话。所以两个 server
-	// 各用一个 handler（会话表互不相通），每个请求按自己带的凭据选 handler：
-	// 带凭据建的会话离开凭据就查不到，匿名会话事后带上凭据也不会升级。
-	readOnlyHandler := newMCPHandler(appServer.mcpServer)
-	fullHandler := newMCPHandler(appServer.fullMCPServer)
-	mcpEndpoint := gin.WrapF(func(w http.ResponseWriter, r *http.Request) {
-		if carriesWriteToken(r, appServer.writeToken) {
-			fullHandler.ServeHTTP(w, r)
-			return
-		}
-		readOnlyHandler.ServeHTTP(w, r)
-	})
-	router.Any("/mcp", mcpEndpoint)
-	router.Any("/mcp/*path", mcpEndpoint)
+	// 读入口 /mcp 和写入口 /write/mcp 各一个 server、各一个 handler（会话表互不相通）：
+	// 在一个入口建的会话拿到另一个入口是 404。写工具执行前还要过写窗口（FLY-6437）。
+	readEndpoint := gin.WrapH(newMCPHandler(appServer.mcpServer))
+	router.Any("/mcp", readEndpoint)
+	router.Any("/mcp/*path", readEndpoint)
+	router.Any("/write/mcp", gin.WrapH(newMCPHandler(appServer.writeMCPServer)))
+
+	// 写窗口：开（要她在手机上批准）、关、查。普通 HTTP，浏览器请求同样被 Origin 规则拒掉。
+	router.GET("/write-window", func(c *gin.Context) { appServer.gate.handleStatus(c) })
+	router.POST("/write-window/open", func(c *gin.Context) { appServer.gate.handleOpen(c) })
+	router.POST("/write-window/close", func(c *gin.Context) { appServer.gate.handleClose(c) })
 
 	return router
 }

@@ -38,9 +38,35 @@ func (c *localCookie) LoadCookies() ([]byte, error) {
 	return data, nil
 }
 
-// SaveCookies 保存 cookies 到文件中。
-func (c *localCookie) SaveCookies(data []byte) error {
-	return os.WriteFile(c.path, data, 0644)
+// 测试用来模拟改名前中断。
+var renameFile = os.Rename
+
+// SaveCookies 保存 cookies：写同目录临时文件、fsync、改名（权限 0600）。
+// 中途被打断时正式文件仍是上一份完整内容。
+func (c *localCookie) SaveCookies(data []byte) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), ".cookies-*.tmp")
+	if err != nil {
+		return errors.Wrap(err, "create temp cookies file")
+	}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if err = tmp.Chmod(0600); err != nil {
+		return errors.Wrap(err, "chmod cookies file")
+	}
+	if _, err = tmp.Write(data); err != nil {
+		return errors.Wrap(err, "write cookies file")
+	}
+	if err = tmp.Sync(); err != nil {
+		return errors.Wrap(err, "sync cookies file")
+	}
+	if err = tmp.Close(); err != nil {
+		return errors.Wrap(err, "close cookies file")
+	}
+	return errors.Wrap(renameFile(tmp.Name(), c.path), "replace cookies file")
 }
 
 // DeleteCookies 删除 cookies 文件。

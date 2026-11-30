@@ -48,7 +48,7 @@ func TestTimeoutE2E(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	configureBrowserTestEnvironment(t, server.URL)
-	existingProfiles := snapshotRodProfiles(t)
+	existingProfiles := snapshotBrowserProfiles(t)
 
 	outcomeCh := make(chan serviceCallOutcome, 1)
 	start := time.Now()
@@ -63,7 +63,7 @@ func TestTimeoutE2E(t *testing.T) {
 		_, outcome.err = NewXiaohongshuService().SearchFeeds(context.Background(), "timeout-fixture", 1)
 	}()
 
-	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
+	lineage := captureBrowserProcess(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
 	outcome := waitForServiceOutcome(t, outcomeCh, searchReturnTimeout)
 	t.Logf("SearchFeeds finished after %s (panic=%v, err=%v)", outcome.elapsed, outcome.panic, outcome.err)
 
@@ -87,7 +87,7 @@ func TestConstructorStall(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	configureBrowserTestEnvironment(t, server.URL)
-	existingProfiles := snapshotRodProfiles(t)
+	existingProfiles := snapshotBrowserProfiles(t)
 
 	outcomeCh := make(chan serviceCallOutcome, 1)
 	start := time.Now()
@@ -102,7 +102,7 @@ func TestConstructorStall(t *testing.T) {
 		_, outcome.err = NewXiaohongshuService().ListFeeds(context.Background())
 	}()
 
-	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
+	lineage := captureBrowserProcess(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
 	outcome := waitForServiceOutcome(t, outcomeCh, searchReturnTimeout)
 	t.Logf("ListFeeds constructor finished after %s (panic=%v, err=%v)", outcome.elapsed, outcome.panic, outcome.err)
 
@@ -119,7 +119,7 @@ func TestQrcodeCleanup(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	configureBrowserTestEnvironment(t, server.URL)
-	existingProfiles := snapshotRodProfiles(t)
+	existingProfiles := snapshotBrowserProfiles(t)
 
 	outcomeCh := make(chan serviceCallOutcome, 1)
 	start := time.Now()
@@ -134,7 +134,7 @@ func TestQrcodeCleanup(t *testing.T) {
 		_, outcome.err = NewXiaohongshuService().GetLoginQrcode(context.Background())
 	}()
 
-	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
+	lineage := captureBrowserProcess(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
 	outcome := waitForServiceOutcome(t, outcomeCh, searchReturnTimeout)
 	t.Logf("GetLoginQrcode finished after %s (panic=%v, err=%v)", outcome.elapsed, outcome.panic, outcome.err)
 
@@ -146,6 +146,9 @@ func TestQrcodeCleanup(t *testing.T) {
 
 func configureBrowserTestEnvironment(t *testing.T, baseURL string) {
 	t.Helper()
+
+	// 临时目录里的 cookies.json 会被优先读取，所以整个换到测试目录。
+	t.Setenv("TMPDIR", t.TempDir())
 
 	oldHeadless := configs.IsHeadless()
 	oldBinPath := configs.GetBinPath()
@@ -220,11 +223,11 @@ func waitForServiceOutcome(t *testing.T, outcomeCh <-chan serviceCallOutcome, ti
 	}
 }
 
-func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]struct{}, outcomeCh <-chan serviceCallOutcome, timeout time.Duration) []processIdentity {
+func captureBrowserProcess(t *testing.T, rootPID int, existingProfiles map[string]struct{}, outcomeCh <-chan serviceCallOutcome, timeout time.Duration) []processIdentity {
 	t.Helper()
 
 	deadline := time.Now().Add(timeout)
-	lastIssue := "no new rod profile observed"
+	lastIssue := "no new browser profile observed"
 	for time.Now().Before(deadline) {
 		select {
 		case outcome := <-outcomeCh:
@@ -232,15 +235,15 @@ func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]st
 		default:
 		}
 
-		profiles, err := filepath.Glob(filepath.Join(os.TempDir(), "rod", "user-data", "*"))
+		profiles, err := filepath.Glob(browserProfiles())
 		if err != nil {
-			t.Fatalf("list rod profiles: %v", err)
+			t.Fatalf("list browser profiles: %v", err)
 		}
 		for _, profile := range profiles {
 			if _, existed := existingProfiles[profile]; existed {
 				continue
 			}
-			lastIssue = "new rod profile observed without a readable SingletonLock"
+			lastIssue = "new browser profile observed without a readable SingletonLock"
 
 			pid, pidErr := chromiumPIDFromProfile(profile)
 			if pidErr != nil {
@@ -252,8 +255,8 @@ func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]st
 				lastIssue = fmt.Sprintf("pid=%d identity lookup failed: %v", pid, processErr)
 				continue
 			}
-			if !isRodBrowserMain(process) {
-				lastIssue = fmt.Sprintf("pid=%d did not match rod main classifier (comm=%q command_sha256=%s)", pid, process.comm, commandHash(process.command))
+			if !isBrowserMain(process) {
+				lastIssue = fmt.Sprintf("pid=%d did not match browser main classifier (comm=%q command_sha256=%s)", pid, process.comm, commandHash(process.command))
 				continue
 			}
 			if !isDescendantOf(process.pid, rootPID) {
@@ -261,34 +264,27 @@ func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]st
 				continue
 			}
 
-			guard, guardErr := processIdentityForPID(process.ppid)
-			if guardErr != nil || !isDescendantOf(guard.pid, rootPID) || !strings.Contains(strings.ToLower(guard.command), "leakless") {
-				t.Fatalf("captured rod Chromium pid=%d without its test-owned leakless parent: %v", process.pid, guardErr)
+			if strings.Contains(process.command, "--remote-debugging-port") || strings.Contains(process.command, "--no-sandbox") {
+				t.Fatalf("browser started with a debug port or without the sandbox: %s", process.command)
 			}
 
-			t.Logf(
-				"captured rod lineage: chromium_pid=%d chromium_command_sha256=%s leakless_pid=%d leakless_command_sha256=%s",
-				process.pid,
-				commandHash(process.command),
-				guard.pid,
-				commandHash(guard.command),
-			)
-			return []processIdentity{process, guard}
+			t.Logf("captured browser: chromium_pid=%d chromium_command_sha256=%s", process.pid, commandHash(process.command))
+			return []processIdentity{process}
 		}
 
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	t.Fatalf("did not capture a test-owned rod Chromium main process within %s: %s", timeout, lastIssue)
+	t.Fatalf("did not capture a test-owned Chromium main process within %s: %s", timeout, lastIssue)
 	return nil
 }
 
-func snapshotRodProfiles(t *testing.T) map[string]struct{} {
+func snapshotBrowserProfiles(t *testing.T) map[string]struct{} {
 	t.Helper()
 
-	profiles, err := filepath.Glob(filepath.Join(os.TempDir(), "rod", "user-data", "*"))
+	profiles, err := filepath.Glob(browserProfiles())
 	if err != nil {
-		t.Fatalf("list existing rod profiles: %v", err)
+		t.Fatalf("list existing browser profiles: %v", err)
 	}
 	result := make(map[string]struct{}, len(profiles))
 	for _, profile := range profiles {
@@ -296,6 +292,9 @@ func snapshotRodProfiles(t *testing.T) map[string]struct{} {
 	}
 	return result
 }
+
+// 管道浏览器的临时 profile。
+func browserProfiles() string { return filepath.Join(os.TempDir(), "xhs-profile-*") }
 
 func chromiumPIDFromProfile(profile string) (int, error) {
 	target, err := os.Readlink(filepath.Join(profile, "SingletonLock"))
@@ -369,12 +368,12 @@ func cString(value []byte) string {
 	return string(value)
 }
 
-func isRodBrowserMain(process processIdentity) bool {
+func isBrowserMain(process processIdentity) bool {
 	command := process.command
 	if strings.Contains(command, "--type=") {
 		return false
 	}
-	if !strings.Contains(command, "/rod/user-data/") && !strings.Contains(command, "/.cache/rod/browser/") {
+	if !strings.Contains(command, "--remote-debugging-pipe") || !strings.Contains(command, "xhs-profile-") {
 		return false
 	}
 	comm := strings.ToLower(process.comm)
@@ -428,7 +427,7 @@ func waitForExactProcessExit(t *testing.T, identities []processIdentity, timeout
 		}
 	}
 
-	t.Fatalf("test-owned rod processes still matched their exact identities after %s: %s", timeout, strings.Join(remaining, ", "))
+	t.Fatalf("test-owned browser processes still matched their exact identities after %s: %s", timeout, strings.Join(remaining, ", "))
 }
 
 func commandHash(command string) string {
