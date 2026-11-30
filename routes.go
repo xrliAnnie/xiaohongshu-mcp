@@ -18,7 +18,7 @@ func setupRoutes(appServer *AppServer) *gin.Engine {
 
 	// 添加中间件
 	router.Use(errorHandlingMiddleware())
-	router.Use(corsMiddleware())
+	router.Use(rejectBrowserOrigin())
 
 	// 健康检查
 	router.GET("/health", healthHandler)
@@ -34,24 +34,6 @@ func setupRoutes(appServer *AppServer) *gin.Engine {
 	)
 	router.Any("/mcp", gin.WrapH(mcpHandler))
 	router.Any("/mcp/*path", gin.WrapH(mcpHandler))
-
-	// API 路由组
-	api := router.Group("/api/v1")
-	{
-		api.GET("/login/status", appServer.checkLoginStatusHandler)
-		api.GET("/login/qrcode", appServer.getLoginQrcodeHandler)
-		api.DELETE("/login/cookies", appServer.deleteCookiesHandler)
-		api.POST("/publish", appServer.publishHandler)
-		api.POST("/publish_video", appServer.publishVideoHandler)
-		api.GET("/feeds/list", appServer.listFeedsHandler)
-		api.GET("/feeds/search", appServer.searchFeedsHandler)
-		api.POST("/feeds/search", appServer.searchFeedsHandler)
-		api.POST("/feeds/detail", appServer.getFeedDetailHandler)
-		api.POST("/user/profile", appServer.userProfileHandler)
-		api.POST("/feeds/comment", appServer.postCommentHandler)
-		api.POST("/feeds/comment/reply", appServer.replyCommentHandler)
-		api.GET("/user/me", appServer.myProfileHandler)
-	}
 
 	return router
 }
