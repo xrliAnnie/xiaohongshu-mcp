@@ -305,10 +305,10 @@ func (m *mediaStore) stage(ctx context.Context, requestID string, inputs []strin
 		}
 		// 只认“交接目录 + 一个文件名”。
 		path := filepath.Clean(input)
-		name := filepath.Base(path)
-		if filepath.Dir(path) != m.inbox || path == m.inbox || name == "." || name == ".." {
+		if filepath.Dir(path) != m.inbox {
 			return nil, errors.Errorf("本地文件要先放进交接目录 %s（不能放子目录）: %s", m.inbox, input)
 		}
+		name := filepath.Base(path)
 		if staged.dir == "" {
 			if err := os.MkdirAll(m.root, 0o700); err != nil {
 				return nil, errors.Wrap(err, "create private media directory")
