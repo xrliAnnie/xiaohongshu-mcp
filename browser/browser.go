@@ -63,7 +63,7 @@ type Browser struct {
 var downloadBrowser = func() (string, error) { return launcher.NewBrowser().Get() }
 
 // PrefetchChromium 下载并校验一次 Chromium，返回可执行文件路径。
-// 只在安装时以服务用户身份运行：rod 的下载锁端口和 --no-sandbox 校验进程只出现在这一刻。
+// 只在安装或换二进制时运行一次：rod 的下载锁端口和 --no-sandbox 校验进程只出现在这一刻。
 func PrefetchChromium() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

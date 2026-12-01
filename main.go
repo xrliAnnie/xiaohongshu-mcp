@@ -74,7 +74,7 @@ func main() {
 }
 
 // buildWriteGate 读两个配置文件（读不到或格式不对就关掉对应功能，读照常），
-// 状态文件和媒体副本放在服务用户的 home 下。
+// 状态文件和媒体副本放在 home 下（部署时 plist 把 HOME 指到服务自己的数据目录）。
 func buildWriteGate(options serviceOptions, home string) *writeGate {
 	var duo duoClient
 	if options.duoConfig != "" {
