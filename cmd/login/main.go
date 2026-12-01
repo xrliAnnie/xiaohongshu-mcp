@@ -20,7 +20,10 @@ func main() {
 	flag.Parse()
 
 	// 登录的时候，需要界面，所以不能无头模式
-	b := browser.NewBrowser(false, browser.WithBinPath(binPath))
+	b, err := browser.NewBrowser(context.Background(), false, browser.WithBinPath(binPath))
+	if err != nil {
+		logrus.Fatalf("failed to start browser: %v", err)
+	}
 	defer b.Close()
 
 	page := b.NewPage()

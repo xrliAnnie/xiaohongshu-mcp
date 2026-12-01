@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xpzouying/xiaohongshu-mcp/browser"
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
 )
 
@@ -45,7 +44,7 @@ func TestGetCollectionContentIntegration(t *testing.T) {
 
 func runOnce(t *testing.T, run int, boardID string, limit int, headless bool) {
 	t.Helper()
-	b := browser.NewBrowser(headless)
+	b := newTestBrowser(t, headless)
 	defer b.Close()
 	page := b.NewPage()
 	defer page.Close()

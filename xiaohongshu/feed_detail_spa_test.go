@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/xpzouying/xiaohongshu-mcp/browser"
 )
 
 func TestRednoteDetailPath(t *testing.T) {
@@ -89,7 +88,7 @@ func TestOpenDetailInAppFixture(t *testing.T) {
 	for _, mode := range []string{"router", "popstate"} {
 		t.Run(mode, func(t *testing.T) {
 			srv := newFakeSPAServer(t, mode)
-			b := browser.NewBrowser(true)
+			b := newTestBrowser(t, true)
 			defer b.Close()
 			page := b.NewPage()
 			defer page.Close()
@@ -108,7 +107,7 @@ func TestOpenDetailInAppFixture(t *testing.T) {
 		t.Cleanup(func() { detailReadyTimeout = old })
 
 		srv := newFakeSPAServer(t, "never")
-		b := browser.NewBrowser(true)
+		b := newTestBrowser(t, true)
 		defer b.Close()
 		page := b.NewPage()
 		defer page.Close()
@@ -136,7 +135,7 @@ func TestGetFeedDetailRednoteIntegration(t *testing.T) {
 	require.NotEmpty(t, feedID, "XHS_DETAIL_FEED_ID required")
 	require.NotEmpty(t, token, "XHS_DETAIL_XSEC_TOKEN required")
 
-	b := browser.NewBrowser(os.Getenv("XHS_DETAIL_HEADED") != "1")
+	b := newTestBrowser(t, os.Getenv("XHS_DETAIL_HEADED") != "1")
 	defer b.Close()
 	page := b.NewPage()
 	defer page.Close()

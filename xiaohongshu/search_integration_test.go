@@ -8,11 +8,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/xpzouying/xiaohongshu-mcp/browser"
 )
 
 func TestSearchWithFilters(t *testing.T) {
-	b := browser.NewBrowser(false)
+	b := newTestBrowser(t, false)
 	defer b.Close()
 
 	page := b.NewPage()

@@ -16,21 +16,37 @@ import (
 // AppServer 应用服务器结构体，封装所有服务和处理器
 type AppServer struct {
 	xiaohongshuService *XiaohongshuService
-	mcpServer          *mcp.Server // 只读：不带写凭据的请求用它
-	fullMCPServer      *mcp.Server // 带全部工具：只给带写凭据的请求
-	writeToken         string      // 空表示不开写操作
+	writes             writeService // 真正执行写操作的一层
+	gate               *writeGate   // 写窗口和逐条批准
+	mcpServer          *mcp.Server  // 读入口 /mcp
+	writeMCPServer     *mcp.Server  // 写入口 /write/mcp
 	router             *gin.Engine
 	httpServer         *http.Server
 }
 
-// NewAppServer 创建新的应用服务器实例
+// writeService 是写操作里真正操作账号的那一步。
+type writeService interface {
+	PublishContent(ctx context.Context, req *PublishRequest) (*PublishResponse, error)
+	PublishVideo(ctx context.Context, req *PublishVideoRequest) (*PublishVideoResponse, error)
+	PostCommentToFeed(ctx context.Context, feedID, xsecToken, content string) (*PostCommentResponse, error)
+	ReplyCommentToFeed(ctx context.Context, feedID, xsecToken, commentID, userID, content string) (*ReplyCommentResponse, error)
+	LikeFeed(ctx context.Context, feedID, xsecToken string) (*ActionResult, error)
+	UnlikeFeed(ctx context.Context, feedID, xsecToken string) (*ActionResult, error)
+	FavoriteFeed(ctx context.Context, feedID, xsecToken string) (*ActionResult, error)
+	UnfavoriteFeed(ctx context.Context, feedID, xsecToken string) (*ActionResult, error)
+	DeleteCookies(ctx context.Context) error
+}
+
+// NewAppServer 创建新的应用服务器实例。默认没配 Duo：写一律被拒；main 按启动参数换掉 gate。
 func NewAppServer(xiaohongshuService *XiaohongshuService) *AppServer {
 	appServer := &AppServer{
 		xiaohongshuService: xiaohongshuService,
+		writes:             xiaohongshuService,
+		gate:               newWriteGate(gateConfig{DefaultMinutes: defaultWindowMinutes, Media: newMediaStore("", "")}),
 	}
 
 	// 初始化 MCP Server（需要在创建 appServer 之后，因为工具注册需要访问 appServer）
-	appServer.mcpServer, appServer.fullMCPServer = InitMCPServer(appServer)
+	appServer.mcpServer, appServer.writeMCPServer = InitMCPServer(appServer)
 
 	return appServer
 }
