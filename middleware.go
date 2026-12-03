@@ -7,18 +7,16 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// corsMiddleware CORS 中间件
-func corsMiddleware() gin.HandlerFunc {
+// rejectBrowserOrigin 拒绝所有带 Origin header 的请求（FLY-6413）。
+// 浏览器的每个 POST（含 no-cors 和 DNS rebinding 页面）以及 CORS 模式的跨站请求都带 Origin；
+// 本机客户端（Claude Code、Node / Python MCP client）不带。本服务没有认证，来自网页的请求一律不处理。
+// 按「header 是否存在」判断，空值的 Origin 同样拒绝。
+func rejectBrowserOrigin() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Header("Access-Control-Allow-Origin", "*")
-		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(http.StatusNoContent)
+		if len(c.Request.Header.Values("Origin")) > 0 {
+			c.AbortWithStatus(http.StatusForbidden)
 			return
 		}
-
 		c.Next()
 	}
 }

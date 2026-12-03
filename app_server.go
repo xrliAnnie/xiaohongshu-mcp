@@ -16,7 +16,9 @@ import (
 // AppServer 应用服务器结构体，封装所有服务和处理器
 type AppServer struct {
 	xiaohongshuService *XiaohongshuService
-	mcpServer          *mcp.Server
+	mcpServer          *mcp.Server // 只读：不带写凭据的请求用它
+	fullMCPServer      *mcp.Server // 带全部工具：只给带写凭据的请求
+	writeToken         string      // 空表示不开写操作
 	router             *gin.Engine
 	httpServer         *http.Server
 }
@@ -28,7 +30,7 @@ func NewAppServer(xiaohongshuService *XiaohongshuService) *AppServer {
 	}
 
 	// 初始化 MCP Server（需要在创建 appServer 之后，因为工具注册需要访问 appServer）
-	appServer.mcpServer = InitMCPServer(appServer)
+	appServer.mcpServer, appServer.fullMCPServer = InitMCPServer(appServer)
 
 	return appServer
 }

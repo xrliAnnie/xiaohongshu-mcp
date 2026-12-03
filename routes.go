@@ -18,40 +18,35 @@ func setupRoutes(appServer *AppServer) *gin.Engine {
 
 	// 添加中间件
 	router.Use(errorHandlingMiddleware())
-	router.Use(corsMiddleware())
+	router.Use(rejectBrowserOrigin())
 
 	// 健康检查
 	router.GET("/health", healthHandler)
 
 	// MCP 端点 - 使用官方 SDK 的 Streamable HTTP Handler
-	mcpHandler := mcp.NewStreamableHTTPHandler(
-		func(r *http.Request) *mcp.Server {
-			return appServer.mcpServer
-		},
+	// SDK 只在新建会话时调用 getServer，之后按 Mcp-Session-Id 直接进会话。所以两个 server
+	// 各用一个 handler（会话表互不相通），每个请求按自己带的凭据选 handler：
+	// 带凭据建的会话离开凭据就查不到，匿名会话事后带上凭据也不会升级。
+	readOnlyHandler := newMCPHandler(appServer.mcpServer)
+	fullHandler := newMCPHandler(appServer.fullMCPServer)
+	mcpEndpoint := gin.WrapF(func(w http.ResponseWriter, r *http.Request) {
+		if carriesWriteToken(r, appServer.writeToken) {
+			fullHandler.ServeHTTP(w, r)
+			return
+		}
+		readOnlyHandler.ServeHTTP(w, r)
+	})
+	router.Any("/mcp", mcpEndpoint)
+	router.Any("/mcp/*path", mcpEndpoint)
+
+	return router
+}
+
+func newMCPHandler(server *mcp.Server) http.Handler {
+	return mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{
 			JSONResponse: true, // 支持 JSON 响应
 		},
 	)
-	router.Any("/mcp", gin.WrapH(mcpHandler))
-	router.Any("/mcp/*path", gin.WrapH(mcpHandler))
-
-	// API 路由组
-	api := router.Group("/api/v1")
-	{
-		api.GET("/login/status", appServer.checkLoginStatusHandler)
-		api.GET("/login/qrcode", appServer.getLoginQrcodeHandler)
-		api.DELETE("/login/cookies", appServer.deleteCookiesHandler)
-		api.POST("/publish", appServer.publishHandler)
-		api.POST("/publish_video", appServer.publishVideoHandler)
-		api.GET("/feeds/list", appServer.listFeedsHandler)
-		api.GET("/feeds/search", appServer.searchFeedsHandler)
-		api.POST("/feeds/search", appServer.searchFeedsHandler)
-		api.POST("/feeds/detail", appServer.getFeedDetailHandler)
-		api.POST("/user/profile", appServer.userProfileHandler)
-		api.POST("/feeds/comment", appServer.postCommentHandler)
-		api.POST("/feeds/comment/reply", appServer.replyCommentHandler)
-		api.GET("/user/me", appServer.myProfileHandler)
-	}
-
-	return router
 }
