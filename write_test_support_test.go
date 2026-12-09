@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -356,60 +357,89 @@ func (r *deadlineRecorder) deadline(path string) time.Time {
 
 // ---- 假 webhook ----
 
-type fakeWebhook struct {
+const testIssue = "TIDE-12"
+const testRecordToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+type fakeBridge struct {
 	server *httptest.Server
 	mu     sync.Mutex
 	status int
+	code   recordProblem
 	hang   bool
 	got    []string
-	raw    []map[string]any
-	query  []string
+	issues []string
+	checks []string
+	check  func(issue string, count int) (int, recordProblem)
 }
 
-func newFakeWebhook(t *testing.T) *fakeWebhook {
+func newFakeBridge(t *testing.T) *fakeBridge {
 	t.Helper()
-	h := &fakeWebhook{status: http.StatusOK}
-	release := make(chan struct{})
-	h.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		h.mu.Lock()
-		content, _ := body["content"].(string)
-		h.got = append(h.got, content)
-		h.raw = append(h.raw, body)
-		h.query = append(h.query, r.URL.RawQuery)
-		status, hang := h.status, h.hang
-		h.mu.Unlock()
-		if hang {
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			}
+	b := &fakeBridge{status: http.StatusOK}
+	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testRecordToken {
+			t.Error("wrong fake Bridge authorization")
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		status, code := http.StatusOK, recordProblem("")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/xiaohongshu/record-target":
+			issue := r.URL.Query().Get("issue")
+			b.mu.Lock()
+			b.checks = append(b.checks, issue)
+			check, count := b.check, len(b.checks)
+			b.mu.Unlock()
+			if check != nil {
+				status, code = check(issue, count)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/xiaohongshu/records":
+			var body struct {
+				Issue string `json:"issue"`
+				Text  string `json:"text"`
+			}
+			decoder := json.NewDecoder(r.Body)
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&body); err != nil || body.Issue == "" || body.Text == "" {
+				t.Errorf("invalid fake Bridge body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			b.mu.Lock()
+			b.got = append(b.got, body.Text)
+			b.issues = append(b.issues, body.Issue)
+			status, code = b.status, b.code
+			hang := b.hang
+			b.mu.Unlock()
+			if hang {
+				<-r.Context().Done()
+				return
+			}
+		default:
+			t.Errorf("unexpected fake Bridge request: %s %s", r.Method, r.URL.Path)
+			status = http.StatusNotFound
+		}
 		w.WriteHeader(status)
+		if code != "" {
+			_ = json.NewEncoder(w).Encode(map[string]recordProblem{"error": code})
+		}
 	}))
-	t.Cleanup(func() { close(release); h.server.Close() })
-	return h
+	t.Cleanup(b.server.Close)
+	return b
 }
 
-func (h *fakeWebhook) logger(timeout time.Duration) *discordLogger {
-	logger := newDiscordLogger(writeLogConfig{WebhookURL: h.server.URL + "/api/webhooks/1/test", ThreadID: "123456789012345678"}, nil)
-	if timeout > 0 {
-		logger.timeout = timeout
-	}
-	return logger
+func (b *fakeBridge) client(timeout time.Duration) *recordClient {
+	return newRecordClient(b.server.URL, testRecordToken, &http.Client{Timeout: timeout})
 }
 
-func (h *fakeWebhook) messages() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return slices.Clone(h.got)
+func (b *fakeBridge) messages() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.got)
 }
 
-func (h *fakeWebhook) configure(change func()) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (b *fakeBridge) configure(change func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	change()
 }
 
@@ -536,13 +566,13 @@ func (f *fakeWrites) DeleteCookies(_ context.Context) error {
 // ---- 整套装配 ----
 
 type rigOptions struct {
-	perAction    bool
-	noDuo        bool
-	noLog        bool
-	logTimeout   time.Duration
-	duoTransport http.RoundTripper
-	wrapMedia    func(mediaStager) mediaStager
-	noInbox      bool
+	perAction     bool
+	noDuo         bool
+	noRecords     bool
+	recordTimeout time.Duration
+	duoTransport  http.RoundTripper
+	wrapMedia     func(mediaStager) mediaStager
+	noInbox       bool
 }
 
 type rig struct {
@@ -552,7 +582,7 @@ type rig struct {
 	statePath string
 	clock     *fakeClock
 	duo       *fakeDuo
-	hook      *fakeWebhook
+	bridge    *fakeBridge
 	writes    *fakeWrites
 	app       *AppServer
 	gate      *writeGate
@@ -580,7 +610,7 @@ func newRig(t *testing.T, options rigOptions) *rig {
 		statePath: filepath.Join(home, "gate-state.json"),
 		clock:     newFakeClock(),
 		duo:       newFakeDuo(t),
-		hook:      newFakeWebhook(t),
+		bridge:    newFakeBridge(t),
 		writes:    &fakeWrites{},
 		options:   options,
 	}
@@ -608,9 +638,9 @@ func (r *rig) newGate() *writeGate {
 	if !r.options.noDuo {
 		duo = r.duo.client(r.options.duoTransport)
 	}
-	var log writeLogger
-	if !r.options.noLog {
-		log = r.hook.logger(r.options.logTimeout)
+	var records *recordClient
+	if !r.options.noRecords {
+		records = r.bridge.client(r.options.recordTimeout)
 	}
 	var media mediaStager = newMediaStore(r.inbox, filepath.Join(r.home, "media"))
 	if r.options.wrapMedia != nil {
@@ -620,7 +650,7 @@ func (r *rig) newGate() *writeGate {
 		PerAction:      r.options.perAction,
 		DefaultMinutes: 60,
 		Duo:            duo,
-		Log:            log,
+		Records:        records,
 		Media:          media,
 		StatePath:      r.statePath,
 		Clock:          r.clock,
@@ -659,6 +689,15 @@ func (r *rig) window(method, path, body string) windowReply {
 func (r *rig) status() windowReply { return r.window(http.MethodGet, "/write-window", "") }
 
 func (r *rig) openRequest(body string) windowReply {
+	if body == "" {
+		body = "{}"
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &fields) == nil && fields != nil && fields["issue"] == nil {
+		fields["issue"] = json.RawMessage(`"` + testIssue + `"`)
+		data, _ := json.Marshal(fields)
+		body = string(data)
+	}
 	return r.window(http.MethodPost, "/write-window/open", body)
 }
 
@@ -686,7 +725,7 @@ func (r *rig) waitIdle() {
 func (r *rig) openWindow(body string) fakePush {
 	r.t.Helper()
 	opened := func() int {
-		return strings.Count(strings.Join(r.hook.messages(), "\n"), "写窗口已打开")
+		return strings.Count(strings.Join(r.bridge.messages(), "\n"), " 已打开 ")
 	}
 	before := opened()
 	if reply := r.openRequest(body); reply.Status != http.StatusAccepted {
@@ -696,7 +735,7 @@ func (r *rig) openWindow(body string) fakePush {
 	r.duo.approve()
 	r.waitState("open")
 	r.waitIdle()
-	if !r.options.noLog {
+	if !r.options.noRecords {
 		// 开窗记录在放行之后发；等它到了，后面按顺序看记录才稳定。
 		eventually(r.t, "opened record", func() bool { return opened() > before })
 	}
@@ -733,6 +772,13 @@ func (r *rig) call(session *mcp.ClientSession, name string, args map[string]any)
 	r.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if slices.Contains(writeTools, name) && args["issue"] == nil {
+		args = maps.Clone(args)
+		if args == nil {
+			args = make(map[string]any)
+		}
+		args["issue"] = testIssue
+	}
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		r.t.Errorf("call %s: %v", name, err)

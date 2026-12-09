@@ -73,6 +73,7 @@ type pushRequest struct {
 	cancelled bool // 待批期间被 close
 	minutes   int64
 	initiator string
+	issue     string
 }
 
 type openWindow struct {
@@ -80,13 +81,14 @@ type openWindow struct {
 	expiresAt time.Time
 	minutes   int64
 	initiator string
+	issue     string
 }
 
 type gateConfig struct {
 	PerAction      bool
 	DefaultMinutes int64
-	Duo            duoClient   // nil = Duo 没配好
-	Log            writeLogger // nil = webhook 没配好
+	Duo            duoClient     // nil = Duo 没配好
+	Records        *recordClient // nil = 写记录没配好
 	Media          mediaStager
 	StatePath      string
 	Clock          gateClock
@@ -96,7 +98,7 @@ type writeGate struct {
 	perAction      bool
 	defaultMinutes int64
 	duo            duoClient
-	log            writeLogger
+	records        *recordClient
 	media          mediaStager
 	clock          gateClock
 	statePath      string
@@ -123,7 +125,7 @@ func newWriteGate(config gateConfig) *writeGate {
 		perAction:      config.PerAction,
 		defaultMinutes: config.DefaultMinutes,
 		duo:            config.Duo,
-		log:            config.Log,
+		records:        config.Records,
 		media:          config.Media,
 		clock:          clock,
 		statePath:      config.StatePath,
@@ -345,7 +347,7 @@ func (g *writeGate) finishPush(request *pushRequest, result pushResult) (cancell
 			record = g.openLocked(request, result.approvedAt)
 		}
 		g.mu.Unlock()
-		g.sendRecord(record)
+		g.sendRecord(request.issue, record)
 	case pushDenied:
 		until := g.clock.Now().Add(pushCooldown)
 		g.shortenHold(until)
@@ -383,6 +385,7 @@ func (g *writeGate) finishPush(request *pushRequest, result pushResult) (cancell
 func (g *writeGate) openLocked(request *pushRequest, approvedAt time.Time) string {
 	window := &openWindow{
 		id:        request.id,
+		issue:     request.issue,
 		expiresAt: approvedAt.Add(time.Duration(request.minutes) * time.Minute),
 		minutes:   request.minutes,
 		initiator: request.initiator,
@@ -390,11 +393,9 @@ func (g *writeGate) openLocked(request *pushRequest, approvedAt time.Time) strin
 	g.window = window
 	// 定时器认指针：旧窗口的定时器碰不到新窗口。
 	g.clock.AfterFunc(window.expiresAt.Sub(g.clock.Now()), func() { g.expire(window) })
-	return fmt.Sprintf("【小红书】写窗口已打开 %d 分钟（到 %s）· 发起（自报）：%s",
-		window.minutes, window.expiresAt.Local().Format("15:04"), window.initiator)
+	return fmt.Sprintf("写窗口 %s 已打开 %d 分钟（到 %s）· 发起（自报）：%s",
+		window.id, window.minutes, window.expiresAt.Local().Format("15:04"), window.initiator)
 }
-
-const expiredRecord = "【小红书】写窗口已关闭（到期）"
 
 func (g *writeGate) expire(window *openWindow) {
 	g.mu.Lock()
@@ -404,17 +405,24 @@ func (g *writeGate) expire(window *openWindow) {
 	}
 	g.mu.Unlock()
 	if current {
-		g.sendRecord(expiredRecord)
+		g.sendExpiry(window)
 	}
 }
 
 // 定时器还没触发但墙钟已过期时，由撞见它的请求收尾。
-func (g *writeGate) dropExpiredLocked(now time.Time) (record string) {
+func (g *writeGate) dropExpiredLocked(now time.Time) *openWindow {
 	if g.window != nil && !now.Before(g.window.expiresAt) {
+		window := g.window
 		g.window = nil
-		return expiredRecord
+		return window
 	}
-	return ""
+	return nil
+}
+
+func (g *writeGate) sendExpiry(window *openWindow) {
+	if window != nil {
+		g.sendRecord(window.issue, "写窗口 "+window.id+" 已关闭（到期）")
+	}
 }
 
 // activeWindow 返回此刻开着的窗口。
@@ -441,13 +449,15 @@ func (g *writeGate) pushBlockedLocked(now time.Time) string {
 }
 
 // sendRecord 发开 / 关窗口的记录；发不出去只记服务日志。
-func (g *writeGate) sendRecord(content string) {
-	if content == "" || g.log == nil {
-		return
+func (g *writeGate) sendRecord(issue, content string) recordProblem {
+	if content == "" {
+		return ""
 	}
-	if err := g.log.Send(content); err != nil {
-		logrus.Warnf("发帖记录没发到 thread: %v", err)
+	problem := g.records.Post(issue, content)
+	if problem != "" {
+		logrus.Warnf("写记录没发到单串: %s", problem)
 	}
+	return problem
 }
 
 // ---- 接口 ----
@@ -469,9 +479,17 @@ func (g *writeGate) pushWindow(request *pushRequest) {
 		{"期间可做", windowActions},
 		{"谁能用", "本机任何程序"},
 		{"发起（自报）", request.initiator},
+		{"单号", request.issue},
 		{"请求", request.id},
 	})
 	result := g.runPush(context.Background(), fmt.Sprintf("打开小红书写窗口 %d 分钟", request.minutes), info)
+	if result.outcome == pushApproved {
+		if problem := g.records.Check(context.Background(), request.issue); problem != "" {
+			logrus.Warnf("写窗口推送 %s: 批准后这张单不能记了（%s）", request.id, problem)
+			g.shortenHold(time.Time{})
+			result = pushResult{outcome: pushNotSent, reason: "这张单现在不能记了"}
+		}
+	}
 	cancelled := g.finishPush(request, result)
 	logrus.Infof("写窗口推送 %s: %s（取消: %v）", request.id, result.reason, cancelled)
 }
@@ -523,6 +541,7 @@ func (g *writeGate) viewLocked(now time.Time) windowView {
 type windowRequest struct {
 	minutes   int64 // 0 = 没给
 	initiator string
+	issue     string
 }
 
 // parseWindowRequest 读请求体（可以没有）。close 只用 initiator。
@@ -560,8 +579,14 @@ func parseWindowRequest(body io.Reader) (windowRequest, error) {
 			if *initiator != "" {
 				request.initiator = *initiator
 			}
+		case "issue":
+			var issue *string
+			if err := json.Unmarshal(raw, &issue); err != nil || issue == nil {
+				return request, errors.New("issue 要是单号字符串")
+			}
+			request.issue = *issue
 		default:
-			return request, errors.New("请求体只认 minutes 和 initiator")
+			return request, errors.New("请求体只认 minutes、initiator 和 issue")
 		}
 	}
 	return request, nil
@@ -600,6 +625,22 @@ func (g *writeGate) handleOpen(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !issuePattern.MatchString(body.issue) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "单号格式不对（例如 TIDE-123）"})
+		return
+	}
+	if g.records == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "写记录没配好"})
+		return
+	}
+	if problem := g.records.Check(c.Request.Context(), body.issue); problem != "" {
+		status := http.StatusServiceUnavailable
+		if problem.badTarget() {
+			status = http.StatusUnprocessableEntity
+		}
+		c.JSON(status, gin.H{"error": problem.message()})
+		return
+	}
 	minutes := body.minutes
 	if minutes == 0 {
 		minutes = g.defaultMinutes
@@ -620,7 +661,7 @@ func (g *writeGate) handleOpen(c *gin.Context) {
 	case g.duo == nil:
 		status, problem = http.StatusServiceUnavailable, "写功能没配好（Duo 配置缺失或无效）"
 	default:
-		request = &pushRequest{id: newRequestID(), kind: pushForWindow, minutes: minutes, initiator: body.initiator}
+		request = &pushRequest{id: newRequestID(), kind: pushForWindow, minutes: minutes, initiator: body.initiator, issue: body.issue}
 		g.pending = request
 	}
 	view := g.viewLocked(now)
@@ -629,7 +670,7 @@ func (g *writeGate) handleOpen(c *gin.Context) {
 	if request != nil {
 		go g.pushWindow(request)
 	}
-	g.sendRecord(expired)
+	g.sendExpiry(expired)
 	g.reply(c, status, view, problem)
 }
 
@@ -641,17 +682,18 @@ func (g *writeGate) handleClose(c *gin.Context) {
 	}
 	g.mu.Lock()
 	now := g.clock.Now()
-	record := g.dropExpiredLocked(now)
-	if g.window != nil {
-		g.window = nil
-		record = "【小红书】写窗口已提前关闭 · 发起（自报）：" + body.initiator
-	}
+	expired := g.dropExpiredLocked(now)
+	closed := g.window
+	g.window = nil
 	if g.pending != nil {
 		g.pending.cancelled = true
 	}
 	view := g.viewLocked(now)
 	g.mu.Unlock()
 
-	g.sendRecord(record)
+	g.sendExpiry(expired)
+	if closed != nil {
+		g.sendRecord(closed.issue, "写窗口 "+closed.id+" 已提前关闭 · 发起（自报）："+body.initiator)
+	}
 	g.reply(c, http.StatusOK, view, "")
 }

@@ -63,8 +63,8 @@ func TestWriteGateClosedWindowRefusesEveryWriteWithoutPush(t *testing.T) {
 	if got := r.writes.calls(); len(got) != 0 {
 		t.Errorf("writes executed = %d, want 0", len(got))
 	}
-	if got := r.hook.messages(); len(got) != 0 {
-		t.Errorf("webhook messages = %v, want none", got)
+	if got := r.bridge.messages(); len(got) != 0 {
+		t.Errorf("Bridge messages = %v, want none", got)
 	}
 }
 
@@ -81,12 +81,12 @@ func TestWriteGateOpensOnlyAfterDuoApproval(t *testing.T) {
 		t.Errorf("push type = %q", push.Type)
 	}
 	keys, values := push.fields(t)
-	want := []string{"时长", "期间可做", "谁能用", "发起（自报）", "请求"}
+	want := []string{"时长", "期间可做", "谁能用", "发起（自报）", "单号", "请求"}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("pushinfo keys = %v, want %v", keys, want)
 	}
 	for key, value := range map[string]string{
-		"时长": "60 分钟", "期间可做": expectedActions, "谁能用": "本机任何程序", "发起（自报）": "Raya", "请求": *reply.PendingID,
+		"时长": "60 分钟", "期间可做": expectedActions, "谁能用": "本机任何程序", "发起（自报）": "Raya", "单号": testIssue, "请求": *reply.PendingID,
 	} {
 		if values[key] != value {
 			t.Errorf("pushinfo %s = %q, want %q", key, values[key], value)
@@ -105,9 +105,9 @@ func TestWriteGateOpensOnlyAfterDuoApproval(t *testing.T) {
 	if open.ExpiresAt == nil || *open.ExpiresAt != wantExpiry || open.Minutes == nil || *open.Minutes != 60 || open.Initiator == nil || *open.Initiator != "Raya" {
 		t.Errorf("open window = %+v, want expiresAt %s", open, wantExpiry)
 	}
-	eventually(t, "opened record", func() bool { return len(r.hook.messages()) == 1 })
-	wantRecord := "【小红书】写窗口已打开 60 分钟（到 " + approvedAt.Add(time.Hour).Local().Format("15:04") + "）· 发起（自报）：Raya"
-	if got := r.hook.messages()[0]; got != wantRecord {
+	eventually(t, "opened record", func() bool { return len(r.bridge.messages()) == 1 })
+	wantRecord := "写窗口 " + *reply.PendingID + " 已打开 60 分钟（到 " + approvedAt.Add(time.Hour).Local().Format("15:04") + "）· 发起（自报）：Raya"
+	if got := r.bridge.messages()[0]; got != wantRecord {
 		t.Errorf("record = %q, want %q", got, wantRecord)
 	}
 	if again := r.openRequest(`{}`); again.Status != http.StatusConflict || again.ExpiresAt == nil || *again.ExpiresAt != wantExpiry {
@@ -130,7 +130,8 @@ func TestWriteGateDefaultsInitiatorAndMinutes(t *testing.T) {
 // T3
 func TestWriteGateRecordsEveryAdmittedWrite(t *testing.T) {
 	r := newRig(t, rigOptions{})
-	r.openWindow(`{"initiator":"Raya"}`)
+	push := r.openWindow(`{"initiator":"Raya"}`)
+	_, fields := push.fields(t)
 	session := r.client(testContext(t))
 	r.clock.Advance(23 * time.Minute)
 
@@ -143,28 +144,24 @@ func TestWriteGateRecordsEveryAdmittedWrite(t *testing.T) {
 	if len(calls) != 1 || calls[0].Content != long || calls[0].FeedID != testFeedID || calls[0].XsecToken != testXsecToken {
 		t.Fatalf("calls = %+v", calls)
 	}
-	records := r.hook.messages()[1:]
+	records := r.bridge.messages()[1:]
 	if len(records) != 1 {
 		t.Fatalf("records = %v", records)
 	}
 	short := string([]rune("第一行 第二行" + strings.Repeat("长", 60))[:40]) + "…"
-	want := "【小红书】评论 · " + r.clock.Now().Local().Format("01-02 15:04") +
+	want := "评论 · " + r.clock.Now().Local().Format("01-02 15:04") +
 		" · 笔记 https://www.xiaohongshu.com/explore/" + testFeedID +
-		" · 「" + short + "」 · 服务返回：成功 · 写窗口还剩 37 分钟（对 Raya 说「关小红书写窗口」可提前关）"
+		" · 「" + short + "」 · 服务返回：成功 · 写窗口 " + fields["请求"] + " 还剩 37 分钟（对 Ariel 说「关小红书写窗口」可提前关）"
 	if records[0] != want {
 		t.Errorf("record = %q\nwant     %q", records[0], want)
 	}
 	if strings.Contains(records[0], testXsecToken) {
 		t.Error("record carries the xsec token")
 	}
-	r.hook.mu.Lock()
-	body, query := r.hook.raw[len(r.hook.raw)-1], r.hook.query[len(r.hook.query)-1]
-	r.hook.mu.Unlock()
-	if mentions, ok := body["allowed_mentions"].(map[string]any); !ok || len(mentions["parse"].([]any)) != 0 || body["flags"] != float64(4) {
-		t.Errorf("webhook body = %v", body)
-	}
-	if query != "thread_id=123456789012345678&wait=true" {
-		t.Errorf("webhook query = %q", query)
+	r.bridge.mu.Lock()
+	defer r.bridge.mu.Unlock()
+	if len(r.bridge.issues) != 2 || r.bridge.issues[0] != testIssue || r.bridge.issues[1] != testIssue {
+		t.Errorf("record destinations = %v", r.bridge.issues)
 	}
 }
 
@@ -181,26 +178,26 @@ func TestWriteGateRecordTextPerAction(t *testing.T) {
 		parts []string
 	}{
 		{"publish_content", map[string]any{"title": "新帖", "content": "正文", "images": []any{image, "https://example.invalid/b.jpg"}},
-			[]string{"【小红书】发帖 · ", "标题「新帖」", "图片 2 张", "公开可见", "服务返回：成功（没确认上线，以主页为准）"}},
+			[]string{"发帖 · ", "标题「新帖」", "图片 2 张", "公开可见", "服务返回：成功（没确认上线，以主页为准）"}},
 		{"publish_with_video", map[string]any{"title": "视频", "content": "正文", "video": video, "visibility": "仅自己可见"},
-			[]string{"【小红书】发视频 · ", "标题「视频」", "视频 1 个", "仅自己可见", "服务返回：成功（没确认上线，以主页为准）"}},
+			[]string{"发视频 · ", "标题「视频」", "视频 1 个", "仅自己可见", "服务返回：成功（没确认上线，以主页为准）"}},
 		{"reply_comment_in_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken, "user_id": "u9", "content": "回你"},
-			[]string{"【小红书】回复评论 · ", "回复用户 u9 的评论", "「回你」", "服务返回：成功"}},
+			[]string{"回复评论 · ", "回复用户 u9 的评论", "「回你」", "服务返回：成功"}},
 		{"like_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken},
-			[]string{"【小红书】点赞 · ", "服务返回：成功（本来就是已赞时不会改变）"}},
+			[]string{"点赞 · ", "服务返回：成功（本来就是已赞时不会改变）"}},
 		{"like_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken, "unlike": true},
-			[]string{"【小红书】取消点赞 · ", "服务返回：成功（本来就没赞时不会改变）"}},
+			[]string{"取消点赞 · ", "服务返回：成功（本来就没赞时不会改变）"}},
 		{"favorite_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken},
-			[]string{"【小红书】收藏 · ", "服务返回：成功（本来就是已收藏时不会改变）"}},
+			[]string{"收藏 · ", "服务返回：成功（本来就是已收藏时不会改变）"}},
 		{"favorite_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken, "unfavorite": true},
-			[]string{"【小红书】取消收藏 · ", "服务返回：成功（本来就没收藏时不会改变）"}},
-		{"delete_cookies", map[string]any{}, []string{"【小红书】退出登录 · ", "服务返回：成功"}},
+			[]string{"取消收藏 · ", "服务返回：成功（本来就没收藏时不会改变）"}},
+		{"delete_cookies", map[string]any{}, []string{"退出登录 · ", "服务返回：成功"}},
 	} {
-		before := len(r.hook.messages())
+		before := len(r.bridge.messages())
 		if reply := r.call(session, tc.name, tc.args); reply.IsError {
 			t.Errorf("%s: %+v", tc.name, reply)
 		}
-		records := r.hook.messages()[before:]
+		records := r.bridge.messages()[before:]
 		if len(records) != 1 {
 			t.Errorf("%s: records = %v", tc.name, records)
 			continue
@@ -230,14 +227,14 @@ func TestWriteGateRecordsErrorsAndPanics(t *testing.T) {
 	if reply := r.call(session, "post_comment_to_feed", comment("甲")); !reply.IsError {
 		t.Errorf("reply = %+v", reply)
 	}
-	failed := r.hook.messages()[len(r.hook.messages())-1]
+	failed := r.bridge.messages()[len(r.bridge.messages())-1]
 	if !strings.Contains(failed, "服务报错：") || !strings.Contains(failed, "（可能没发出去，也可能已发出，去主页看）") || strings.Contains(failed, testXsecToken) {
 		t.Errorf("error record = %q", failed)
 	}
 
 	r.writes.set(func() { r.writes.err = context.DeadlineExceeded })
 	r.call(session, "like_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken})
-	if got := r.hook.messages()[len(r.hook.messages())-1]; !strings.Contains(got, "服务报错：超时") {
+	if got := r.bridge.messages()[len(r.bridge.messages())-1]; !strings.Contains(got, "服务报错：超时") {
 		t.Errorf("timeout record = %q", got)
 	}
 
@@ -249,39 +246,45 @@ func TestWriteGateRecordsErrorsAndPanics(t *testing.T) {
 		{"post_comment_to_feed", comment("乙")},
 		{"reply_comment_in_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken, "comment_id": "c1", "content": "丙"}},
 	} {
-		before := len(r.hook.messages())
+		before := len(r.bridge.messages())
 		reply := r.call(session, tc.name, tc.args)
 		// 记录发完后 panic 原样抛给外层 withPanicRecovery。
 		if !reply.IsError || !strings.Contains(reply.Text, "内部错误") {
 			t.Errorf("%s: reply = %+v", tc.name, reply)
 		}
-		records := r.hook.messages()[before:]
+		records := r.bridge.messages()[before:]
 		if len(records) != 1 || !strings.Contains(records[0], "服务报错：内部错误") {
 			t.Errorf("%s: records = %v", tc.name, records)
 		}
 	}
 }
 
-func TestWriteGateWebhookFailureDoesNotBlockTheWrite(t *testing.T) {
-	r := newRig(t, rigOptions{logTimeout: 200 * time.Millisecond})
+func TestWriteGateRecordFailureDoesNotBlockTheWrite(t *testing.T) {
+	r := newRig(t, rigOptions{recordTimeout: 200 * time.Millisecond})
 	r.openWindow("")
 	session := r.client(testContext(t))
 
-	r.hook.configure(func() { r.hook.status = http.StatusInternalServerError })
+	r.bridge.configure(func() { r.bridge.status, r.bridge.code = http.StatusBadGateway, "discord_failed" })
 	reply := r.call(session, "post_comment_to_feed", comment("甲"))
-	if reply.IsError || !strings.Contains(reply.Text, "评论发表成功") || !strings.Contains(reply.Text, "发帖记录没发到 thread（HTTP 500）") {
+	if reply.IsError || !strings.Contains(reply.Text, "评论发表成功") || !strings.Contains(reply.Text, "写记录没发到单串（Discord 没收下）。这次写已经执行，不要再调用写工具重发") {
 		t.Errorf("500: reply = %+v", reply)
 	}
-	r.hook.configure(func() { r.hook.hang = true })
+	r.bridge.configure(func() { r.bridge.status, r.bridge.code = http.StatusConflict, "thread_changed" })
+	if reply := r.call(session, "post_comment_to_feed", comment("换串")); reply.IsError ||
+		!strings.Contains(reply.Text, "写记录没发到单串（这张单的讨论串刚换过）。这次写已经执行，不要再调用写工具重发") ||
+		strings.Contains(reply.Text, "重试") {
+		t.Errorf("409: reply = %+v", reply)
+	}
+	r.bridge.configure(func() { r.bridge.hang = true })
 	reply = r.call(session, "post_comment_to_feed", comment("乙"))
-	if reply.IsError || !strings.Contains(reply.Text, "发帖记录没发到 thread（超时）") {
+	if reply.IsError || !strings.Contains(reply.Text, "写记录没发到单串（Bridge 超时）。这次写已经执行，不要再调用写工具重发") {
 		t.Errorf("timeout: reply = %+v", reply)
 	}
-	if strings.Contains(reply.Text, "/api/webhooks/") {
-		t.Error("reply leaks the webhook URL")
+	if strings.Contains(reply.Text, testRecordToken) || strings.Contains(reply.Text, "重试") {
+		t.Error("record failure leaked token or advised retry")
 	}
-	if got := len(r.writes.calls()); got != 2 {
-		t.Errorf("writes executed = %d, want 2", got)
+	if got := len(r.writes.calls()); got != 3 {
+		t.Errorf("writes executed = %d, want 3", got)
 	}
 }
 
@@ -298,8 +301,8 @@ func TestWriteGateExpires(t *testing.T) {
 	r.clock.Advance(time.Second)
 	r.waitState("closed")
 	eventually(t, "expiry record", func() bool {
-		messages := r.hook.messages()
-		return len(messages) > 0 && messages[len(messages)-1] == "【小红书】写窗口已关闭（到期）"
+		messages := r.bridge.messages()
+		return len(messages) > 0 && strings.HasSuffix(messages[len(messages)-1], " 已关闭（到期）")
 	})
 	pushes := r.duo.count("/auth/v2/auth")
 	if reply := r.call(session, "post_comment_to_feed", comment("过期了")); !reply.IsError || !strings.Contains(reply.Text, "写窗口没开") {
@@ -322,7 +325,7 @@ func TestWriteGateStaleTimerLeavesNewWindowAlone(t *testing.T) {
 	if state := r.status().State; state != "open" {
 		t.Fatalf("new window state = %s", state)
 	}
-	for _, message := range r.hook.messages() {
+	for _, message := range r.bridge.messages() {
 		if strings.Contains(message, "到期") && !strings.Contains(message, "已打开") {
 			t.Errorf("unexpected expiry record %q", message)
 		}
@@ -339,18 +342,18 @@ func TestWriteGateEarlyClose(t *testing.T) {
 	if reply.Status != http.StatusOK || reply.State != "closed" || reply.Cancelled || reply.ExpiresAt != nil {
 		t.Fatalf("close = %+v", reply)
 	}
-	messages := r.hook.messages()
-	if messages[len(messages)-1] != "【小红书】写窗口已提前关闭 · 发起（自报）：Raya" {
+	messages := r.bridge.messages()
+	if !strings.HasSuffix(messages[len(messages)-1], " 已提前关闭 · 发起（自报）：Raya") {
 		t.Errorf("records = %v", messages)
 	}
 	if got := r.call(session, "post_comment_to_feed", comment("关了")); !got.IsError || !strings.Contains(got.Text, "写窗口没开") {
 		t.Errorf("after close: %+v", got)
 	}
-	before := len(r.hook.messages())
+	before := len(r.bridge.messages())
 	if again := r.closeRequest(""); again.Status != http.StatusOK || again.State != "closed" || again.Cancelled {
 		t.Errorf("close twice = %+v", again)
 	}
-	if len(r.hook.messages()) != before {
+	if len(r.bridge.messages()) != before {
 		t.Error("closing a closed window sent a record")
 	}
 }
@@ -364,9 +367,9 @@ func TestWriteGateRunningWriteFinishesAfterClose(t *testing.T) {
 	if reply := r.call(session, "post_comment_to_feed", comment("执行中被关")); reply.IsError {
 		t.Fatalf("reply = %+v", reply)
 	}
-	records := r.hook.messages()
+	records := r.bridge.messages()
 	last := records[len(records)-1]
-	if !strings.Contains(last, "服务返回：成功") || !strings.Contains(last, "写窗口已关") {
+	if !strings.Contains(last, "服务返回：成功") || !strings.Contains(last, " 已关") {
 		t.Errorf("record = %q", last)
 	}
 }
@@ -502,7 +505,7 @@ func TestWriteGatePendingBlocksAndCloseCancels(t *testing.T) {
 	if got := r.status(); got.State != "closed" || got.CooldownUntil != nil {
 		t.Fatalf("after approving the cancelled push: %+v", got)
 	}
-	for _, message := range r.hook.messages() {
+	for _, message := range r.bridge.messages() {
 		t.Errorf("cancelled push produced record %q", message)
 	}
 	r.openAndWaitPush("open right after")
@@ -725,7 +728,7 @@ func TestWriteGateOpenRequestBody(t *testing.T) {
 }
 
 // T15
-func TestWriteGateWithoutDuoOrWebhook(t *testing.T) {
+func TestWriteGateWithoutDuoOrRecordClient(t *testing.T) {
 	r := newRig(t, rigOptions{noDuo: true})
 	if reply := r.openRequest(""); reply.Status != http.StatusServiceUnavailable || reply.Error == "" {
 		t.Errorf("open without duo = %+v", reply)
@@ -734,11 +737,13 @@ func TestWriteGateWithoutDuoOrWebhook(t *testing.T) {
 		t.Errorf("status without duo = %+v", got)
 	}
 
-	r = newRig(t, rigOptions{noLog: true})
-	r.openWindow("")
+	r = newRig(t, rigOptions{noRecords: true})
+	if reply := r.openRequest(""); reply.Status != http.StatusServiceUnavailable {
+		t.Errorf("open without records = %+v", reply)
+	}
 	reply := r.call(r.client(testContext(t)), "post_comment_to_feed", comment("甲"))
-	if reply.IsError || !strings.Contains(reply.Text, "发帖记录没配置") {
-		t.Errorf("write without webhook = %+v", reply)
+	if !reply.IsError || !strings.Contains(reply.Text, "写记录没配好") || len(r.writes.calls()) != 0 {
+		t.Errorf("write without records = %+v", reply)
 	}
 }
 
@@ -765,12 +770,12 @@ func TestWriteGateWindowModeStagesLocalMedia(t *testing.T) {
 		t.Errorf("private copy left behind: %v", err)
 	}
 
-	before := len(r.hook.messages())
+	before := len(r.bridge.messages())
 	denied := r.call(session, "publish_with_video", map[string]any{"title": "t", "content": "c", "video": "/etc/hosts"})
 	if !denied.IsError || !strings.Contains(denied.Text, "没有执行") {
 		t.Errorf("video outside the inbox: %+v", denied)
 	}
-	if len(r.writes.calls()) != 1 || len(r.hook.messages()) != before {
+	if len(r.writes.calls()) != 1 || len(r.bridge.messages()) != before {
 		t.Error("a preparation failure executed or was recorded")
 	}
 }

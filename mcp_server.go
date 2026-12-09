@@ -18,6 +18,7 @@ func boolPtr(b bool) *bool { return &b }
 
 // PublishContentArgs 发布内容的参数
 type PublishContentArgs struct {
+	Issue      string   `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	Title      string   `json:"title" jsonschema:"内容标题（小红书限制：最多20个中文字或英文单词）"`
 	Content    string   `json:"content" jsonschema:"正文内容，不包含以#开头的标签内容，所有话题标签都用tags参数来生成和提供即可"`
 	Images     []string `json:"images" jsonschema:"图片路径列表（至少需要1张图片）。支持两种方式：1. HTTP/HTTPS图片链接（自动下载）；2. 本地图片绝对路径（本地文件先放进 /Users/Shared/xiaohongshu-mcp/inbox/）"`
@@ -30,6 +31,7 @@ type PublishContentArgs struct {
 
 // PublishVideoArgs 发布视频的参数（仅支持本地单个视频文件）
 type PublishVideoArgs struct {
+	Issue      string   `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	Title      string   `json:"title" jsonschema:"内容标题（小红书限制：最多20个中文字或英文单词）"`
 	Content    string   `json:"content" jsonschema:"正文内容，不包含以#开头的标签内容，所有话题标签都用tags参数来生成和提供即可"`
 	Video      string   `json:"video" jsonschema:"本地视频绝对路径（仅支持单个视频文件；本地文件先放进 /Users/Shared/xiaohongshu-mcp/inbox/）"`
@@ -40,6 +42,10 @@ type PublishVideoArgs struct {
 }
 
 // SearchFeedsArgs 搜索内容的参数
+type DeleteCookiesArgs struct {
+	Issue string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
+}
+
 type SearchFeedsArgs struct {
 	Keyword string       `json:"keyword" jsonschema:"搜索关键词"`
 	Filters FilterOption `json:"filters,omitempty" jsonschema:"筛选选项"`
@@ -74,6 +80,7 @@ type UserProfileArgs struct {
 
 // PostCommentArgs 发表评论的参数
 type PostCommentArgs struct {
+	Issue     string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID    string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	Content   string `json:"content" jsonschema:"评论内容"`
@@ -81,6 +88,7 @@ type PostCommentArgs struct {
 
 // ReplyCommentArgs 回复评论的参数
 type ReplyCommentArgs struct {
+	Issue     string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID    string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	CommentID string `json:"comment_id,omitempty" jsonschema:"目标评论ID，从评论列表获取"`
@@ -90,6 +98,7 @@ type ReplyCommentArgs struct {
 
 // LikeFeedArgs 点赞参数
 type LikeFeedArgs struct {
+	Issue     string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID    string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	Unlike    bool   `json:"unlike,omitempty" jsonschema:"是否取消点赞，true为取消点赞，false或未设置则为点赞"`
@@ -97,6 +106,7 @@ type LikeFeedArgs struct {
 
 // FavoriteFeedArgs 收藏参数
 type FavoriteFeedArgs struct {
+	Issue      string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID     string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken  string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	Unfavorite bool   `json:"unfavorite,omitempty" jsonschema:"是否取消收藏，true为取消收藏，false或未设置则为收藏"`
@@ -258,8 +268,8 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						DestructiveHint: boolPtr(true),
 					},
 				},
-				withPanicRecovery("delete_cookies", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-					result := appServer.handleDeleteCookies(ctx)
+				withPanicRecovery("delete_cookies", func(ctx context.Context, req *mcp.CallToolRequest, args DeleteCookiesArgs) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleDeleteCookies(ctx, args.Issue)
 					return convertToMCPResult(result), nil, nil
 				}),
 			)
@@ -288,6 +298,7 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						"visibility":  args.Visibility,
 						"products":    convertStringsToInterfaces(args.Products),
 					}
+					argsMap["issue"] = args.Issue
 					result := appServer.handlePublishContent(ctx, argsMap)
 					return convertToMCPResult(result), nil, nil
 				}),
@@ -416,6 +427,7 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						"xsec_token": args.XsecToken,
 						"content":    args.Content,
 					}
+					argsMap["issue"] = args.Issue
 					result := appServer.handlePostComment(ctx, argsMap)
 					return convertToMCPResult(result), nil, nil
 				}),
@@ -448,6 +460,7 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						"user_id":    args.UserID,
 						"content":    args.Content,
 					}
+					argsMap["issue"] = args.Issue
 					result := appServer.handleReplyComment(ctx, argsMap)
 					return convertToMCPResult(result), nil, nil
 				}),
@@ -475,6 +488,7 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						"visibility":  args.Visibility,
 						"products":    convertStringsToInterfaces(args.Products),
 					}
+					argsMap["issue"] = args.Issue
 					result := appServer.handlePublishVideo(ctx, argsMap)
 					return convertToMCPResult(result), nil, nil
 				}),
@@ -498,6 +512,7 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						"xsec_token": args.XsecToken,
 						"unlike":     args.Unlike,
 					}
+					argsMap["issue"] = args.Issue
 					result := appServer.handleLikeFeed(ctx, argsMap)
 					return convertToMCPResult(result), nil, nil
 				}),
@@ -521,6 +536,7 @@ func toolDefinitions(appServer *AppServer) []toolDefinition {
 						"xsec_token": args.XsecToken,
 						"unfavorite": args.Unfavorite,
 					}
+					argsMap["issue"] = args.Issue
 					result := appServer.handleFavoriteFeed(ctx, argsMap)
 					return convertToMCPResult(result), nil, nil
 				}),

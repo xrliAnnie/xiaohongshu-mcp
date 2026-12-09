@@ -1,7 +1,7 @@
 package main
 
-// FLY-6437：服务数据目录里的两个配置文件，启动时读一次。
-// 格式校验限定了去向：签名只发给 Duo 域名，记录只发给 Discord。错误信息不带任何字段值。
+// FLY-6437：Duo 配置文件在启动时读一次。
+// 格式校验限定了去向：签名只发给 Duo 域名，写记录只发给本机 Bridge。错误信息不带任何字段值。
 
 import (
 	"bytes"
@@ -23,19 +23,15 @@ type duoConfig struct {
 	Device   string `json:"device"`
 }
 
-type writeLogConfig struct {
-	WebhookURL string `json:"webhook_url"`
-	ThreadID   string `json:"thread_id"`
-}
-
 var (
-	duoHostPattern     = regexp.MustCompile(`^api-[a-z0-9]+\.duosecurity\.com$`)
-	duoIKeyPattern     = regexp.MustCompile(`^DI[A-Z0-9]{18}$`)
-	duoSKeyPattern     = regexp.MustCompile(`^[A-Za-z0-9]{40}$`)
-	duoUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9@._+-]{1,128}$`)
-	duoDevicePattern   = regexp.MustCompile(`^DP[A-Z0-9]{18}$`)
-	webhookPattern     = regexp.MustCompile(`^https://discord\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,80}$`)
-	snowflakePattern   = regexp.MustCompile(`^[0-9]{17,20}$`)
+	duoHostPattern         = regexp.MustCompile(`^api-[a-z0-9]+\.duosecurity\.com$`)
+	duoIKeyPattern         = regexp.MustCompile(`^DI[A-Z0-9]{18}$`)
+	duoSKeyPattern         = regexp.MustCompile(`^[A-Za-z0-9]{40}$`)
+	duoUsernamePattern     = regexp.MustCompile(`^[A-Za-z0-9@._+-]{1,128}$`)
+	duoDevicePattern       = regexp.MustCompile(`^DP[A-Z0-9]{18}$`)
+	recordBridgeURLPattern = regexp.MustCompile(`^http://127\.0\.0\.1:[1-9][0-9]{0,4}$`)
+	recordTokenPattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	issuePattern           = regexp.MustCompile(`^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,8}$`)
 )
 
 // readStrictJSON 读一个只含已知键的 JSON 对象。
@@ -77,20 +73,6 @@ func loadDuoConfig(path string) (*duoConfig, error) {
 		if !check.pattern.MatchString(check.value) {
 			return nil, errors.Errorf("field %s has the wrong format", check.field)
 		}
-	}
-	return &config, nil
-}
-
-func loadWriteLogConfig(path string) (*writeLogConfig, error) {
-	var config writeLogConfig
-	if err := readStrictJSON(path, &config); err != nil {
-		return nil, err
-	}
-	if !webhookPattern.MatchString(config.WebhookURL) {
-		return nil, errors.New("field webhook_url has the wrong format")
-	}
-	if !snowflakePattern.MatchString(config.ThreadID) {
-		return nil, errors.New("field thread_id has the wrong format")
 	}
 	return &config, nil
 }

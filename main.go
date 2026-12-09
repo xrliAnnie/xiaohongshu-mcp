@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"github.com/sirupsen/logrus"
@@ -13,11 +14,11 @@ import (
 
 // serviceOptions 是写功能相关的启动参数（FLY-6437）。
 type serviceOptions struct {
-	duoConfig      string
-	writeLogConfig string
-	windowMinutes  int64
-	perAction      bool
-	mediaInbox     string
+	duoConfig       string
+	recordBridgeURL string
+	windowMinutes   int64
+	perAction       bool
+	mediaInbox      string
 }
 
 func main() {
@@ -33,7 +34,7 @@ func main() {
 	flag.StringVar(&port, "port", ":18060", "端口")
 	flag.BoolVar(&prefetchBrowser, "prefetch-browser", false, "只下载并校验一次 Chromium，打印路径后退出")
 	flag.StringVar(&options.duoConfig, "duo-config", "", "Duo 配置文件；不给 = 写功能关闭")
-	flag.StringVar(&options.writeLogConfig, "write-log-config", "", "发帖记录 webhook 配置文件")
+	flag.StringVar(&options.recordBridgeURL, "record-bridge-url", "", "写记录用的本机 Bridge 地址")
 	flag.Int64Var(&options.windowMinutes, "write-window-minutes", defaultWindowMinutes, "写窗口默认分钟数")
 	flag.BoolVar(&options.perAction, "per-action-approval", false, "写窗口没开时，每次写单独发一条 Duo 推送")
 	flag.StringVar(&options.mediaInbox, "media-inbox", "", "本地图片和视频的交接目录；不给 = 本地路径直接用")
@@ -73,7 +74,7 @@ func main() {
 	}
 }
 
-// buildWriteGate 读两个配置文件（读不到或格式不对就关掉对应功能，读照常），
+// buildWriteGate 加载 Duo 配置和写记录令牌（缺失或格式不对时读照常），
 // 状态文件和媒体副本放在 home 下（部署时 plist 把 HOME 指到服务自己的数据目录）。
 func buildWriteGate(options serviceOptions, home string) *writeGate {
 	var duo duoClient
@@ -84,23 +85,16 @@ func buildWriteGate(options serviceOptions, home string) *writeGate {
 			duo = newDuoAuthClient(*config, nil)
 		}
 	}
-	var writeLog writeLogger
-	if options.writeLogConfig != "" {
-		if config, err := loadWriteLogConfig(options.writeLogConfig); err != nil {
-			logrus.Errorf("发帖记录配置不可用: %v", err)
-		} else {
-			writeLog = newDiscordLogger(*config, nil)
-		}
-	}
+	records := loadRecordClient(options.recordBridgeURL, (*exec.Cmd).Output)
 	media := newMediaStore(options.mediaInbox, filepath.Join(home, "media"))
 	media.removeLeftovers()
-	logrus.Infof("写窗口: 默认 %d 分钟，逐条批准 %v，Duo %v，发帖记录 %v",
-		options.windowMinutes, options.perAction, duo != nil, writeLog != nil)
+	logrus.Infof("写窗口: 默认 %d 分钟，逐条批准 %v，Duo %v，写记录 %v",
+		options.windowMinutes, options.perAction, duo != nil, records != nil)
 	return newWriteGate(gateConfig{
 		PerAction:      options.perAction,
 		DefaultMinutes: options.windowMinutes,
 		Duo:            duo,
-		Log:            writeLog,
+		Records:        records,
 		Media:          media,
 		StatePath:      filepath.Join(home, "gate-state.json"),
 	})

@@ -99,10 +99,10 @@ func (s *AppServer) handleGetLoginQrcode(ctx context.Context) *MCPToolResult {
 }
 
 // handleDeleteCookies 处理删除 cookies 请求，用于登录重置
-func (s *AppServer) handleDeleteCookies(ctx context.Context) (result *MCPToolResult) {
+func (s *AppServer) handleDeleteCookies(ctx context.Context, issue string) (result *MCPToolResult) {
 	logrus.Info("MCP: 删除 cookies，重置登录状态")
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{Tool: toolDeleteCookies})
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Tool: toolDeleteCookies, Issue: issue})
 	if rejected != nil {
 		return rejected
 	}
@@ -168,7 +168,8 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 
 	logrus.Infof("MCP: 发布内容 - 标题: %s, 图片数量: %d, 标签数量: %d, 定时: %s, 原创: %v, visibility: %s, 商品: %v", title, len(imagePaths), len(tags), scheduleAt, isOriginal, visibility, products)
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue,
 		Tool: toolPublishContent, Title: title, Content: content, Images: imagePaths, Tags: tags,
 		ScheduleAt: scheduleAt, IsOriginal: isOriginal, Visibility: visibility, Products: products,
 	})
@@ -252,7 +253,8 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 
 	logrus.Infof("MCP: 发布视频 - 标题: %s, 标签数量: %d, 定时: %s, visibility: %s, 商品: %v", title, len(tags), scheduleAt, visibility, products)
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue,
 		Tool: toolPublishVideo, Title: title, Content: content, Video: videoPath, Tags: tags,
 		ScheduleAt: scheduleAt, Visibility: visibility, Products: products,
 	})
@@ -582,7 +584,8 @@ func (s *AppServer) handleLikeFeed(ctx context.Context, args map[string]interfac
 	}
 	unlike, _ := args["unlike"].(bool)
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{Tool: toolLikeFeed, FeedID: feedID, XsecToken: xsecToken, Unlike: unlike})
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue, Tool: toolLikeFeed, FeedID: feedID, XsecToken: xsecToken, Unlike: unlike})
 	if rejected != nil {
 		return rejected
 	}
@@ -625,7 +628,8 @@ func (s *AppServer) handleFavoriteFeed(ctx context.Context, args map[string]inte
 	}
 	unfavorite, _ := args["unfavorite"].(bool)
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{Tool: toolFavoriteFeed, FeedID: feedID, XsecToken: xsecToken, Unfavorite: unfavorite})
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue, Tool: toolFavoriteFeed, FeedID: feedID, XsecToken: xsecToken, Unfavorite: unfavorite})
 	if rejected != nil {
 		return rejected
 	}
@@ -696,7 +700,8 @@ func (s *AppServer) handlePostComment(ctx context.Context, args map[string]inter
 
 	logrus.Infof("MCP: 发表评论 - Feed ID: %s, 内容长度: %d", feedID, len(content))
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{Tool: toolPostComment, FeedID: feedID, XsecToken: xsecToken, Text: content})
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue, Tool: toolPostComment, FeedID: feedID, XsecToken: xsecToken, Text: content})
 	if rejected != nil {
 		return rejected
 	}
@@ -777,7 +782,8 @@ func (s *AppServer) handleReplyComment(ctx context.Context, args map[string]inte
 
 	logrus.Infof("MCP: 回复评论 - Feed ID: %s, Comment ID: %s, User ID: %s, 内容长度: %d", feedID, commentID, userID, len(content))
 
-	ticket, rejected := s.gate.admit(ctx, writeSpec{
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue,
 		Tool: toolReplyComment, FeedID: feedID, XsecToken: xsecToken, CommentID: commentID, UserID: userID, Text: content,
 	})
 	if rejected != nil {

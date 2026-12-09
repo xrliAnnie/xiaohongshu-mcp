@@ -4,6 +4,10 @@
 > 以 root 运行的容器里 Chromium 起不来。本服务只在 macOS 上部署；Windows 版只保证能编译，
 > 浏览器功能会报不支持。下面是上游原文。
 
+> macOS 写入口需要 `-record-bridge-url http://127.0.0.1:9876` 和登录钥匙串
+> 的写记录令牌（`flywheel-xhs-record` / `bridge-token`）。7 个写工具和开窗请求都需提供
+> Ariel 的单号。记录由 Bridge 写进该单的讨论串。
+
 ## 0. 重点注意
 
 写在最前面。

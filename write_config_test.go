@@ -67,27 +67,13 @@ func TestLoadDuoConfig(t *testing.T) {
 	}
 }
 
-func TestLoadWriteLogConfig(t *testing.T) {
-	token := strings.Repeat("a", 68)
-	good := `{"webhook_url":"https://discord.com/api/webhooks/123456789012345678/` + token + `","thread_id":"123456789012345679"}`
-	config, err := loadWriteLogConfig(writeTempFile(t, good))
-	if err != nil || config.ThreadID != "123456789012345679" || !strings.HasSuffix(config.WebhookURL, token) {
-		t.Fatalf("valid config: %v", err)
+func TestRecordBridgeURLPattern(t *testing.T) {
+	if !recordBridgeURLPattern.MatchString("http://127.0.0.1:9876") {
+		t.Fatal("loopback address rejected")
 	}
-	for _, content := range []string{
-		strings.Replace(good, "https://discord.com/", "https://discord.com.evil.example/", 1),
-		strings.Replace(good, "https://", "http://", 1),
-		strings.Replace(good, `"123456789012345679"`, `"abc"`, 1),
-		strings.Replace(good, token, "short", 1),
-		strings.Replace(good, `,"thread_id":"123456789012345679"`, "", 1),
-		strings.Replace(good, "{", `{"extra":"x",`, 1),
-		`{}`, `null`,
-	} {
-		_, err := loadWriteLogConfig(writeTempFile(t, content))
-		if err == nil {
-			t.Errorf("accepted %q", content)
-		} else if strings.Contains(err.Error(), token) {
-			t.Errorf("error echoes the webhook token: %v", err)
+	for _, value := range []string{"", "https://127.0.0.1:9876", "http://localhost:9876", "http://127.0.0.1:09876", "http://127.0.0.1:9876/path", "http://127.0.0.1:9876@other"} {
+		if recordBridgeURLPattern.MatchString(value) {
+			t.Errorf("accepted %q", value)
 		}
 	}
 }

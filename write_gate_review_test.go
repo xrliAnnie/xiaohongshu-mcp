@@ -39,7 +39,7 @@ func TestWriteGateWindowGoneWhilePreparingDoesNotExecute(t *testing.T) {
 			if got := len(r.writes.calls()); got != 0 {
 				t.Errorf("writes executed = %d", got)
 			}
-			for _, message := range r.hook.messages() {
+			for _, message := range r.bridge.messages() {
 				if strings.Contains(message, "发视频") {
 					t.Errorf("refused write was recorded: %q", message)
 				}
@@ -70,15 +70,15 @@ func TestWriteGateRefusesIDsThatWouldChangeTheTarget(t *testing.T) {
 			r.openWindow("")
 		}
 		session := r.client(testContext(t))
-		pushes, records := r.duo.count("/auth/v2/auth"), len(r.hook.messages())
+		pushes, records := r.duo.count("/auth/v2/auth"), len(r.bridge.messages())
 		for _, tc := range bad {
 			reply := r.call(session, tc.name, tc.args)
 			if !reply.IsError || !strings.Contains(reply.Text, "ID 只能是") {
 				t.Errorf("perAction=%v %s %v: reply = %+v", perAction, tc.name, tc.args, reply)
 			}
 		}
-		if len(r.writes.calls()) != 0 || r.duo.count("/auth/v2/auth") != pushes || len(r.hook.messages()) != records {
-			t.Errorf("perAction=%v: writes %d, pushes %d, records %v", perAction, len(r.writes.calls()), r.duo.count("/auth/v2/auth")-pushes, r.hook.messages()[records:])
+		if len(r.writes.calls()) != 0 || r.duo.count("/auth/v2/auth") != pushes || len(r.bridge.messages()) != records {
+			t.Errorf("perAction=%v: writes %d, pushes %d, records %v", perAction, len(r.writes.calls()), r.duo.count("/auth/v2/auth")-pushes, r.bridge.messages()[records:])
 		}
 	}
 }
@@ -96,7 +96,7 @@ func TestWriteGateIgnoresAnApprovalHandledAfterPushEndBy(t *testing.T) {
 		if got := r.status(); got.State != "closed" || got.CooldownUntil == nil {
 			t.Fatalf("status = %+v", got)
 		}
-		for _, message := range r.hook.messages() {
+		for _, message := range r.bridge.messages() {
 			t.Errorf("late approval produced record %q", message)
 		}
 	})

@@ -42,6 +42,7 @@ const (
 
 // writeSpec 是一次写要执行的全部参数。
 type writeSpec struct {
+	Issue      string
 	Tool       string
 	FeedID     string
 	XsecToken  string
@@ -87,6 +88,7 @@ type mediaFile struct {
 // digest 是批准内容的摘要；字段顺序由结构体固定。本地路径不算内容，媒体按哈希和大小算。
 func (s writeSpec) digest(files []mediaFile) string {
 	type arguments struct {
+		Issue      string   `json:"issue"`
 		FeedID     string   `json:"feed_id"`
 		XsecToken  string   `json:"xsec_token"`
 		CommentID  string   `json:"comment_id"`
@@ -108,7 +110,7 @@ func (s writeSpec) digest(files []mediaFile) string {
 		Args    arguments   `json:"args"`
 		Media   []mediaFile `json:"media"`
 	}{1, s.Tool, arguments{
-		s.FeedID, s.XsecToken, s.CommentID, s.UserID, s.Text, s.Title, s.Content, s.Tags, s.Products,
+		s.Issue, s.FeedID, s.XsecToken, s.CommentID, s.UserID, s.Text, s.Title, s.Content, s.Tags, s.Products,
 		s.ScheduleAt, s.Visibility, s.IsOriginal, s.Unlike, s.Unfavorite,
 	}, files})
 	sum := sha256.Sum256(append([]byte(digestDomain), document...))
@@ -223,7 +225,7 @@ func (s writeSpec) pushFields(files []mediaFile, fingerprint string) []pushField
 	case toolDeleteCookies:
 		fields = []pushField{{"操作", "删除服务保存的登录 cookie（退出登录，之后要重新扫码）"}}
 	}
-	return append(fields, pushField{"指纹", fingerprint}, pushField{"发起", "写入口"})
+	return append(fields, pushField{"单号", s.Issue}, pushField{"指纹", fingerprint}, pushField{"发起", "写入口"})
 }
 
 // ---- 媒体交接 ----
@@ -370,11 +372,12 @@ func (m *mediaStore) copyFromInbox(ctx context.Context, name, destination string
 
 // writeTicket 一次放行过的写：执行用它里面的参数和媒体，结束时记一条。
 type writeTicket struct {
-	gate   *writeGate
-	spec   writeSpec
-	media  *stagedMedia
-	window *openWindow // nil = 逐条批准
-	cause  error       // 执行返回的错误
+	gate      *writeGate
+	spec      writeSpec
+	media     *stagedMedia
+	window    *openWindow // nil = 逐条批准
+	requestID string
+	cause     error // 执行返回的错误
 }
 
 func (t *writeTicket) mediaPaths() []string { return t.media.paths }
@@ -396,10 +399,23 @@ func (g *writeGate) admit(ctx context.Context, spec writeSpec) (*writeTicket, *M
 			return nil, refusal("没有执行：笔记、评论、用户 ID 只能是字母、数字、- 和 _")
 		}
 	}
+	if !issuePattern.MatchString(spec.Issue) {
+		return nil, refusal("没有执行：单号格式不对（例如 TIDE-123）")
+	}
+	if g.records == nil {
+		return nil, refusal("没有执行：写记录没配好（Bridge 地址或令牌缺失或无效）")
+	}
+	if problem := g.records.Check(ctx, spec.Issue); problem != "" {
+		return nil, refusal("没有执行，也没有推送：" + problem.message())
+	}
 	if g.activeWindow() != nil {
 		media, err := g.media.stage(ctx, newRequestID(), spec.mediaInputs(), false)
 		if err != nil {
 			return nil, refusal("没有执行：" + err.Error())
+		}
+		if rejected := g.checkBeforeWrite(ctx, spec.Issue); rejected != nil {
+			media.remove()
+			return nil, rejected
 		}
 		// 复制媒体要时间：开始执行的这一刻窗口还得开着。
 		window := g.activeWindow()
@@ -413,6 +429,13 @@ func (g *writeGate) admit(ctx context.Context, spec writeSpec) (*writeTicket, *M
 		return nil, refusal(refusedNoWindow)
 	}
 	return g.admitPerAction(ctx, spec)
+}
+
+func (g *writeGate) checkBeforeWrite(ctx context.Context, issue string) *MCPToolResult {
+	if problem := g.records.Check(ctx, issue); problem != "" {
+		return refusal("没有执行：这张单现在不能记了（" + problem.message() + "）")
+	}
+	return nil
 }
 
 // admitPerAction：先看能不能推 → 冻结 → 推送放得下全文 → 占名额 → 等批准。
@@ -440,7 +463,7 @@ func (g *writeGate) admitPerAction(ctx context.Context, spec writeSpec) (*writeT
 			media.remove()
 		}
 	}()
-	ticket := &writeTicket{gate: g, spec: frozen, media: media}
+	ticket := &writeTicket{gate: g, spec: frozen, media: media, requestID: requestID}
 
 	info := encodePushInfo(frozen.pushFields(media.files, frozen.digest(media.files)[:8]))
 	if len(info) >= duoPushInfoLimit {
@@ -450,16 +473,24 @@ func (g *writeGate) admitPerAction(ctx context.Context, spec writeSpec) (*writeT
 	g.mu.Lock()
 	now := g.clock.Now()
 	if g.window != nil && now.Before(g.window.expiresAt) { // 冻结期间窗口开了
-		ticket.window = g.window
 		g.mu.Unlock()
-		admitted = true
-		return ticket, nil
+		if rejected := g.checkBeforeWrite(ctx, frozen.Issue); rejected != nil {
+			return nil, rejected
+		}
+		g.mu.Lock()
+		now = g.clock.Now()
+		if g.window != nil && now.Before(g.window.expiresAt) {
+			ticket.window = g.window
+			g.mu.Unlock()
+			admitted = true
+			return ticket, nil
+		}
 	}
 	if blocked := g.pushBlockedLocked(now); blocked != "" {
 		g.mu.Unlock()
 		return nil, refusal("没有执行，也没有推送：" + blocked)
 	}
-	request := &pushRequest{id: requestID, kind: pushForAction, initiator: "写入口"}
+	request := &pushRequest{id: requestID, kind: pushForAction, initiator: "写入口", issue: frozen.Issue}
 	g.pending = request
 	g.mu.Unlock()
 
@@ -470,6 +501,9 @@ func (g *writeGate) admitPerAction(ctx context.Context, spec writeSpec) (*writeT
 	case cancelled:
 		return nil, refusal("这次写已被关窗口取消，没有执行")
 	case result.outcome == pushApproved:
+		if rejected := g.checkBeforeWrite(ctx, frozen.Issue); rejected != nil {
+			return nil, rejected
+		}
 		admitted = true
 		return ticket, nil
 	case result.outcome == pushDenied:
@@ -504,25 +538,22 @@ func (t *writeTicket) finish(result **MCPToolResult) {
 
 func (t *writeTicket) suffix() string {
 	if t.window == nil {
-		return "逐条批准"
+		return "逐条批准 " + t.requestID
 	}
 	t.gate.mu.Lock()
 	defer t.gate.mu.Unlock()
 	remaining := t.window.expiresAt.Sub(t.gate.clock.Now())
 	if t.gate.window != t.window || remaining <= 0 {
-		return "写窗口已关"
+		return "写窗口 " + t.window.id + " 已关"
 	}
-	return fmt.Sprintf("写窗口还剩 %d 分钟（对 Raya 说「关小红书写窗口」可提前关）", int64(math.Ceil(remaining.Minutes())))
+	return fmt.Sprintf("写窗口 %s 还剩 %d 分钟（对 Ariel 说「关小红书写窗口」可提前关）", t.window.id, int64(math.Ceil(remaining.Minutes())))
 }
 
 // record 发这次写的记录；返回要附在工具结果后面的提示（发成功时为空）。
 func (t *writeTicket) record(outcome string) string {
-	if t.gate.log == nil {
-		return "发帖记录没配置"
-	}
-	if err := t.gate.log.Send(recordLine(t.gate.clock.Now(), t.spec, outcome, t.suffix())); err != nil {
-		logrus.Warnf("发帖记录没发到 thread: %v", err)
-		return "发帖记录没发到 thread（" + err.Error() + "）"
+	line := recordLine(t.gate.clock.Now(), t.spec, outcome, t.suffix())
+	if problem := t.gate.sendRecord(t.spec.Issue, line); problem != "" {
+		return "写记录没发到单串（" + problem.message() + "）。这次写已经执行，不要再调用写工具重发"
 	}
 	return ""
 }

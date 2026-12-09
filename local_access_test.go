@@ -43,7 +43,7 @@ func allToolNames() []string {
 	return names
 }
 
-// 默认装配：没有 Duo、没有 webhook，写全部被拒。
+// 默认装配：没有 Duo、没有写记录配置，写全部被拒。
 func newLocalAccessServer(t *testing.T) (*gin.Engine, string) {
 	t.Helper()
 	isolateEnv(t)

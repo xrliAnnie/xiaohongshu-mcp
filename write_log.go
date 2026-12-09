@@ -1,87 +1,19 @@
 package main
 
-// FLY-6437：每次放行的写、窗口开 / 关，各发一条记录到她的 thread（Discord webhook）。
-// 记录只写“请求了什么、服务返回了什么”，不说已发出。发送失败不挡写，不重试。
-// webhook URL 带令牌：任何错误和日志都不带 URL。
-
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
 )
 
-const (
-	webhookTimeout     = 5 * time.Second
-	maxRecordRunes     = 2000
-	maxQuotedRunes     = 40
-	discordNoEmbedFlag = 4
-)
-
-type writeLogger interface {
-	// Send 发一条记录；错误只带分类（超时 / HTTP 状态码 / 网络错误）。
-	Send(content string) error
-}
-
-type discordLogger struct {
-	url     string
-	client  *http.Client
-	timeout time.Duration
-}
-
-func newDiscordLogger(config writeLogConfig, client *http.Client) *discordLogger {
-	own := http.Client{}
-	if client != nil {
-		own = *client
-	}
-	own.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	query := url.Values{"wait": {"true"}, "thread_id": {config.ThreadID}}
-	return &discordLogger{url: config.WebhookURL + "?" + query.Encode(), client: &own, timeout: webhookTimeout}
-}
-
-func (l *discordLogger) Send(content string) error {
-	if runes := []rune(content); len(runes) > maxRecordRunes {
-		content = string(runes[:maxRecordRunes-1]) + "…"
-	}
-	body, err := json.Marshal(map[string]any{
-		"content":          content,
-		"allowed_mentions": map[string]any{"parse": []string{}},
-		"flags":            discordNoEmbedFlag,
-	})
-	if err != nil {
-		return errors.New("网络错误")
-	}
-	// 独立的 context：客户端断开也照发。
-	ctx, cancel := context.WithTimeout(context.Background(), l.timeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, l.url, bytes.NewReader(body))
-	if err != nil {
-		return errors.New("网络错误")
-	}
-	request.Header.Set("Content-Type", "application/json")
-	response, err := l.client.Do(request)
-	if err != nil {
-		if ctx.Err() != nil {
-			return errors.New("超时")
-		}
-		return errors.New("网络错误")
-	}
-	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("HTTP %d", response.StatusCode)
-	}
-	return nil
-}
+const maxRecordUnits = 1900
+const maxQuotedRunes = 40
 
 // oneLine 把用户写的文字压成一行并截短。
 func oneLine(text string) string {
@@ -140,8 +72,33 @@ func failureNote(category string) string {
 }
 
 func recordLine(now time.Time, spec writeSpec, result, suffix string) string {
-	parts := []string{"【小红书】" + spec.actionLabel(), now.Local().Format("01-02 15:04")}
-	parts = append(parts, spec.recordDetails()...)
-	parts = append(parts, result, suffix)
-	return strings.Join(parts, " · ")
+	const separator = " · "
+	prefix := spec.actionLabel() + separator + now.Local().Format("01-02 15:04")
+	tail := separator + result + separator + suffix
+	details := spec.recordDetails()
+	if len(details) == 0 {
+		return prefix + tail
+	}
+	prefix += separator
+	middle := strings.Join(details, separator)
+	budget := maxRecordUnits - utf16Length(prefix) - utf16Length(tail)
+	if utf16Length(middle) > budget {
+		budget-- // 留一个码元给省略号。
+		for index, r := range middle {
+			budget -= utf16.RuneLen(r)
+			if budget < 0 {
+				middle = middle[:index] + "…"
+				break
+			}
+		}
+	}
+	return prefix + middle + tail
+}
+
+func utf16Length(text string) int {
+	size := 0
+	for _, r := range text {
+		size += utf16.RuneLen(r)
+	}
+	return size
 }
