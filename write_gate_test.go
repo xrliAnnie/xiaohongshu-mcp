@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 const expectedActions = "发帖、发视频、评论、回复评论、点赞、取消点赞、收藏、取消收藏、退出登录（删除登录 cookie，之后要重新扫码）"
@@ -220,14 +223,17 @@ func TestWriteGateRecordTextPerAction(t *testing.T) {
 
 func TestPublishIssueRecordLinkFLY7338(t *testing.T) {
 	for _, tc := range []struct {
-		name, tool, postID          string
-		perAction, scheduled, fails bool
+		name, tool, postID   string
+		perAction, scheduled bool
+		executorErr          error
 	}{
-		{"image", "publish_content", "64f1a2b3c4d5e6f7a8b9c0d1", false, false, false},
-		{"video", "publish_with_video", "64f1a2b3c4d5e6f7a8b9c0d2", true, false, false},
-		{"scheduled with no ID", "publish_with_video", "", false, true, false},
-		{"success without ID", "publish_content", "", false, false, false},
-		{"executor error", "publish_content", "", false, false, true},
+		{"image", "publish_content", "64f1a2b3c4d5e6f7a8b9c0d1", false, false, nil},
+		{"video", "publish_with_video", "64f1a2b3c4d5e6f7a8b9c0d2", true, false, nil},
+		{"scheduled with no ID", "publish_with_video", "", false, true, nil},
+		{"success without ID", "publish_content", "", false, false, nil},
+		{"executor error", "publish_content", "", false, false, errors.New("fixture publish failed")},
+		{"image HTTP rejection", "publish_content", "", false, false, fmt.Errorf("发布失败: %w", xiaohongshu.ErrPublishRejected)},
+		{"video HTTP rejection", "publish_with_video", "", true, false, fmt.Errorf("发布失败: %w", xiaohongshu.ErrPublishRejected)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t, rigOptions{perAction: tc.perAction})
@@ -236,9 +242,7 @@ func TestPublishIssueRecordLinkFLY7338(t *testing.T) {
 			}
 			r.writes.set(func() {
 				r.writes.postID = tc.postID
-				if tc.fails {
-					r.writes.err = errors.New("fixture publish failed")
-				}
+				r.writes.err = tc.executorErr
 			})
 			file, _ := r.inboxFile("media.bin", "media")
 			args := map[string]any{"title": "本次发布", "content": "正文"}
@@ -262,7 +266,7 @@ func TestPublishIssueRecordLinkFLY7338(t *testing.T) {
 				reply = r.call(session, tc.tool, args)
 			}
 			records := r.bridge.messages()[before:]
-			if len(records) != 1 || len(r.writes.calls()) != 1 || reply.IsError != tc.fails {
+			if len(records) != 1 || len(r.writes.calls()) != 1 || reply.IsError != (tc.executorErr != nil) {
 				t.Fatalf("want one publish and one record, reply=%+v records=%v", reply, records)
 			}
 			record := records[0]
@@ -270,7 +274,13 @@ func TestPublishIssueRecordLinkFLY7338(t *testing.T) {
 				t.Errorf("missing action details: %s", record)
 			}
 			switch {
-			case tc.fails:
+			case errors.Is(tc.executorErr, xiaohongshu.ErrPublishRejected):
+				const rejection = "平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）"
+				if !strings.Contains(reply.Text, rejection) || !strings.Contains(record, "服务报错："+rejection) ||
+					strings.Contains(reply.Text, "发布成功") || strings.Contains(record, "发布成功") {
+					t.Errorf("rejection misreported: reply=%+v record=%s", reply, record)
+				}
+			case tc.executorErr != nil:
 				if strings.Contains(record, "链接未取到") || !strings.Contains(record, "服务报错") {
 					t.Errorf("failure misreported: %s", record)
 				}

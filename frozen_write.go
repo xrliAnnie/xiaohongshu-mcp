@@ -22,6 +22,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/pkg/downloader"
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 const (
@@ -529,7 +530,10 @@ func (t *writeTicket) finish(result **MCPToolResult) {
 		panic(recovered)
 	}
 	outcome := successNote(t.spec, t.postID, t.linkUnavailable)
-	if *result == nil || (*result).IsError || t.cause != nil {
+	switch {
+	case errors.Is(t.cause, xiaohongshu.ErrPublishRejected):
+		outcome = "服务报错：" + xiaohongshu.ErrPublishRejected.Error()
+	case *result == nil || (*result).IsError || t.cause != nil:
 		outcome = failureNote(failureCategory(t.cause))
 	}
 	if note := t.record(outcome); note != "" && *result != nil {

@@ -20,6 +20,9 @@ type PublishReceipt struct {
 
 const maxPublishReceiptBytes = 64 * 1024
 
+// ErrPublishRejected is safe to include in a write record.
+var ErrPublishRejected = errors.New("平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）")
+
 var publishNoteID = regexp.MustCompile(`^[0-9a-f]{24}$`)
 
 func isPublishRequest(method, address string) bool {
@@ -44,12 +47,15 @@ func (o *publishObservation) request(event *proto.NetworkRequestWillBeSent) {
 	}
 }
 
-func (o *publishObservation) response(event *proto.NetworkResponseReceived) {
+func (o *publishObservation) response(event *proto.NetworkResponseReceived) error {
 	if o.requestID != "" && event.RequestID == o.requestID && event.Response != nil &&
 		isPublishRequest("POST", event.Response.URL) {
 		o.hasReply = true
 		o.status = event.Response.Status
+		_, err := parsePublishReceipt(o.status, nil)
+		return err
 	}
+	return nil
 }
 
 func (o *publishObservation) matches(id proto.NetworkRequestID) bool {
@@ -58,7 +64,7 @@ func (o *publishObservation) matches(id proto.NetworkRequestID) bool {
 
 func parsePublishReceipt(status int, reply *proto.NetworkGetResponseBodyResult) (PublishReceipt, error) {
 	if status < 200 || status >= 300 {
-		return PublishReceipt{LinkUnavailable: "发布回包没有确认提交"}, nil
+		return PublishReceipt{}, ErrPublishRejected
 	}
 	if reply == nil || len(reply.Body) > maxPublishReceiptBytes {
 		return PublishReceipt{LinkUnavailable: "无法读取发布回包"}, nil
@@ -82,7 +88,7 @@ func parsePublishReceipt(status int, reply *proto.NetworkGetResponseBodyResult) 
 		return PublishReceipt{LinkUnavailable: "发布回包格式无法识别"}, nil
 	}
 	if !*result.Success {
-		return PublishReceipt{}, errors.New("平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）")
+		return PublishReceipt{}, ErrPublishRejected
 	}
 	if !publishNoteID.MatchString(result.Data.ID) {
 		return PublishReceipt{LinkUnavailable: "发布回包没有有效的笔记 ID"}, nil
@@ -104,7 +110,13 @@ func submitPublishAndReadReceipt(page *rod.Page) (PublishReceipt, error) {
 	var receiptErr error
 	wait := observedPage.EachEvent(
 		observation.request,
-		observation.response,
+		func(event *proto.NetworkResponseReceived) bool {
+			if err := observation.response(event); err != nil {
+				receipt, receiptErr = PublishReceipt{}, err
+				return true
+			}
+			return false
+		},
 		func(event *proto.NetworkLoadingFinished) bool {
 			if !observation.matches(event.RequestID) {
 				return false
@@ -114,7 +126,7 @@ func submitPublishAndReadReceipt(page *rod.Page) (PublishReceipt, error) {
 				return true
 			}
 			var body *proto.NetworkGetResponseBodyResult
-			if observation.status >= 200 && observation.status < 300 && event.EncodedDataLength <= maxPublishReceiptBytes {
+			if event.EncodedDataLength <= maxPublishReceiptBytes {
 				body, _ = (proto.NetworkGetResponseBody{RequestID: event.RequestID}).Call(observedPage)
 			}
 			receipt, receiptErr = parsePublishReceipt(observation.status, body)

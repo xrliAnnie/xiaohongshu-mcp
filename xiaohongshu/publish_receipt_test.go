@@ -2,6 +2,7 @@ package xiaohongshu
 
 import (
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
@@ -18,8 +19,8 @@ func TestPublishReceiptMatchesOnlyItsSubmitFLY7338(t *testing.T) {
 			Request:   &proto.NetworkRequest{Method: method, URL: address},
 		})
 	}
-	reply := func(observation *publishObservation, id, address string, status int) {
-		observation.response(&proto.NetworkResponseReceived{
+	reply := func(observation *publishObservation, id, address string, status int) error {
+		return observation.response(&proto.NetworkResponseReceived{
 			RequestID: proto.NetworkRequestID(id),
 			Response:  &proto.NetworkResponse{Status: status, URL: address},
 		})
@@ -35,17 +36,27 @@ func TestPublishReceiptMatchesOnlyItsSubmitFLY7338(t *testing.T) {
 	send(&image, "image", "POST", fixturePublishURL)
 	send(&video, "video", "POST", fixturePublishURL)
 	send(&image, "later", "POST", fixturePublishURL)
-	reply(&image, "video", fixturePublishURL, 200)
-	reply(&image, "image", "https://other.invalid/web_api/sns/v2/note", 200)
+	if reply(&image, "video", fixturePublishURL, 403) != nil ||
+		reply(&image, "image", "https://other.invalid/web_api/sns/v2/note", 403) != nil {
+		t.Fatal("unrelated HTTP rejection changed this submission")
+	}
 	if image.hasReply || video.hasReply || image.matches("later") {
 		t.Fatal("foreign, redirected, or later request changed this submission")
 	}
 
-	reply(&image, "image", fixturePublishURL, 200)
-	reply(&video, "video", fixturePublishURL, 202)
+	if reply(&image, "image", fixturePublishURL, 200) != nil ||
+		reply(&video, "video", fixturePublishURL, 202) != nil {
+		t.Fatal("2xx response was treated as a rejection")
+	}
 	if !image.hasReply || image.status != 200 || !image.matches("image") ||
 		!video.hasReply || video.status != 202 || !video.matches("video") {
 		t.Fatalf("receipts crossed: image=%+v video=%+v", image, video)
+	}
+
+	var denied publishObservation
+	send(&denied, "denied", "POST", fixturePublishURL)
+	if err := reply(&denied, "denied", fixturePublishURL, 403); !errors.Is(err, ErrPublishRejected) {
+		t.Fatalf("HTTP rejection must be known from headers alone: %v", err)
 	}
 }
 
@@ -64,7 +75,7 @@ func TestParsePublishReceiptFLY7338(t *testing.T) {
 		{name: "missing success proof", body: `{"data":{"id":"` + id + `"}}`, status: 200, reason: "格式"},
 		{name: "malformed", body: "{", status: 200, reason: "格式"},
 		{name: "oversized", body: strings.Repeat(" ", maxPublishReceiptBytes) + valid, status: 200, reason: "无法读取"},
-		{name: "non-success HTTP", body: valid, status: 503, reason: "没有确认"},
+		{name: "non-success HTTP", body: valid, status: 503, rejected: true},
 		{name: "explicit rejection", body: `{"success":false,"msg":"secret"}`, status: 200, rejected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,7 +86,7 @@ func TestParsePublishReceiptFLY7338(t *testing.T) {
 			got, err := parsePublishReceipt(tc.status, &proto.NetworkGetResponseBodyResult{Body: body, Base64Encoded: tc.base64})
 			switch {
 			case tc.rejected:
-				if err == nil || err.Error() != "平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）" || got.PostID != "" {
+				if err == nil || err.Error() != "平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）" || got != (PublishReceipt{}) {
 					t.Fatalf("rejection: got %+v, err %v", got, err)
 				}
 			case tc.reason != "":
