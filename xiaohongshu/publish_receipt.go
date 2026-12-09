@@ -82,7 +82,7 @@ func parsePublishReceipt(status int, reply *proto.NetworkGetResponseBodyResult) 
 		return PublishReceipt{LinkUnavailable: "发布回包格式无法识别"}, nil
 	}
 	if !*result.Success {
-		return PublishReceipt{}, errors.New("平台回包明确拒绝本次发布")
+		return PublishReceipt{}, errors.New("平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）")
 	}
 	if !publishNoteID.MatchString(result.Data.ID) {
 		return PublishReceipt{LinkUnavailable: "发布回包没有有效的笔记 ID"}, nil

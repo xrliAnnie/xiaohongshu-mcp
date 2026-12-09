@@ -75,7 +75,7 @@ func TestParsePublishReceiptFLY7338(t *testing.T) {
 			got, err := parsePublishReceipt(tc.status, &proto.NetworkGetResponseBodyResult{Body: body, Base64Encoded: tc.base64})
 			switch {
 			case tc.rejected:
-				if err == nil || strings.Contains(err.Error(), "secret") || got.PostID != "" {
+				if err == nil || err.Error() != "平台回包明确拒绝本次发布（以主页为准，确认没发出再重试）" || got.PostID != "" {
 					t.Fatalf("rejection: got %+v, err %v", got, err)
 				}
 			case tc.reason != "":
