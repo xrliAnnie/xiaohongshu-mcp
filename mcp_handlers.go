@@ -99,11 +99,18 @@ func (s *AppServer) handleGetLoginQrcode(ctx context.Context) *MCPToolResult {
 }
 
 // handleDeleteCookies 处理删除 cookies 请求，用于登录重置
-func (s *AppServer) handleDeleteCookies(ctx context.Context) *MCPToolResult {
+func (s *AppServer) handleDeleteCookies(ctx context.Context, issue string) (result *MCPToolResult) {
 	logrus.Info("MCP: 删除 cookies，重置登录状态")
 
-	err := s.xiaohongshuService.DeleteCookies(ctx)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Tool: toolDeleteCookies, Issue: issue})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&result)
+
+	err := s.writes.DeleteCookies(ctx)
 	if err != nil {
+		ticket.fail(err)
 		return &MCPToolResult{
 			Content: []MCPContent{{Type: "text", Text: "删除 cookies 失败: " + err.Error()}},
 			IsError: true,
@@ -121,7 +128,7 @@ func (s *AppServer) handleDeleteCookies(ctx context.Context) *MCPToolResult {
 }
 
 // handlePublishContent 处理发布内容
-func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]interface{}) (toolResult *MCPToolResult) {
 	logrus.Info("MCP: 发布内容")
 
 	// 解析参数
@@ -161,21 +168,33 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 
 	logrus.Infof("MCP: 发布内容 - 标题: %s, 图片数量: %d, 标签数量: %d, 定时: %s, 原创: %v, visibility: %s, 商品: %v", title, len(imagePaths), len(tags), scheduleAt, isOriginal, visibility, products)
 
-	// 构建发布请求
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue,
+		Tool: toolPublishContent, Title: title, Content: content, Images: imagePaths, Tags: tags,
+		ScheduleAt: scheduleAt, IsOriginal: isOriginal, Visibility: visibility, Products: products,
+	})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&toolResult)
+	spec := ticket.spec
+
+	// 构建发布请求：本地图片换成私有副本
 	req := &PublishRequest{
-		Title:      title,
-		Content:    content,
-		Images:     imagePaths,
-		Tags:       tags,
-		ScheduleAt: scheduleAt,
-		IsOriginal: isOriginal,
-		Visibility: visibility,
-		Products:   products,
+		Title:      spec.Title,
+		Content:    spec.Content,
+		Images:     ticket.mediaPaths(),
+		Tags:       spec.Tags,
+		ScheduleAt: spec.ScheduleAt,
+		IsOriginal: spec.IsOriginal,
+		Visibility: spec.Visibility,
+		Products:   spec.Products,
 	}
 
 	// 执行发布
-	result, err := s.xiaohongshuService.PublishContent(ctx, req)
+	result, err := s.writes.PublishContent(ctx, req)
 	if err != nil {
+		ticket.fail(err)
 		return &MCPToolResult{
 			Content: []MCPContent{{
 				Type: "text",
@@ -185,6 +204,8 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 		}
 	}
 
+	ticket.postID = result.PostID
+	ticket.linkUnavailable = result.LinkUnavailable
 	resultText := fmt.Sprintf("内容发布成功: %+v", result)
 	return &MCPToolResult{
 		Content: []MCPContent{{
@@ -195,7 +216,7 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 }
 
 // handlePublishVideo 处理发布视频内容（仅本地单个视频文件）
-func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]interface{}) (toolResult *MCPToolResult) {
 	logrus.Info("MCP: 发布视频内容（本地）")
 
 	title, _ := args["title"].(string)
@@ -234,20 +255,32 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 
 	logrus.Infof("MCP: 发布视频 - 标题: %s, 标签数量: %d, 定时: %s, visibility: %s, 商品: %v", title, len(tags), scheduleAt, visibility, products)
 
-	// 构建发布请求
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue,
+		Tool: toolPublishVideo, Title: title, Content: content, Video: videoPath, Tags: tags,
+		ScheduleAt: scheduleAt, Visibility: visibility, Products: products,
+	})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&toolResult)
+	spec := ticket.spec
+
+	// 构建发布请求：视频换成私有副本
 	req := &PublishVideoRequest{
-		Title:      title,
-		Content:    content,
-		Video:      videoPath,
-		Tags:       tags,
-		ScheduleAt: scheduleAt,
-		Visibility: visibility,
-		Products:   products,
+		Title:      spec.Title,
+		Content:    spec.Content,
+		Video:      ticket.mediaPaths()[0],
+		Tags:       spec.Tags,
+		ScheduleAt: spec.ScheduleAt,
+		Visibility: spec.Visibility,
+		Products:   spec.Products,
 	}
 
 	// 执行发布
-	result, err := s.xiaohongshuService.PublishVideo(ctx, req)
+	result, err := s.writes.PublishVideo(ctx, req)
 	if err != nil {
+		ticket.fail(err)
 		return &MCPToolResult{
 			Content: []MCPContent{{
 				Type: "text",
@@ -257,6 +290,8 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 		}
 	}
 
+	ticket.postID = result.PostID
+	ticket.linkUnavailable = result.LinkUnavailable
 	resultText := fmt.Sprintf("视频发布成功: %+v", result)
 	return &MCPToolResult{
 		Content: []MCPContent{{
@@ -542,7 +577,7 @@ func (s *AppServer) handleUserProfile(ctx context.Context, args map[string]any) 
 }
 
 // handleLikeFeed 处理点赞/取消点赞
-func (s *AppServer) handleLikeFeed(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+func (s *AppServer) handleLikeFeed(ctx context.Context, args map[string]interface{}) (result *MCPToolResult) {
 	feedID, ok := args["feed_id"].(string)
 	if !ok || feedID == "" {
 		return &MCPToolResult{Content: []MCPContent{{Type: "text", Text: "操作失败: 缺少feed_id参数"}}, IsError: true}
@@ -553,16 +588,24 @@ func (s *AppServer) handleLikeFeed(ctx context.Context, args map[string]interfac
 	}
 	unlike, _ := args["unlike"].(bool)
 
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue, Tool: toolLikeFeed, FeedID: feedID, XsecToken: xsecToken, Unlike: unlike})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&result)
+
 	var res *ActionResult
 	var err error
 
 	if unlike {
-		res, err = s.xiaohongshuService.UnlikeFeed(ctx, feedID, xsecToken)
+		res, err = s.writes.UnlikeFeed(ctx, feedID, xsecToken)
 	} else {
-		res, err = s.xiaohongshuService.LikeFeed(ctx, feedID, xsecToken)
+		res, err = s.writes.LikeFeed(ctx, feedID, xsecToken)
 	}
 
 	if err != nil {
+		ticket.fail(err)
 		action := "点赞"
 		if unlike {
 			action = "取消点赞"
@@ -578,7 +621,7 @@ func (s *AppServer) handleLikeFeed(ctx context.Context, args map[string]interfac
 }
 
 // handleFavoriteFeed 处理收藏/取消收藏
-func (s *AppServer) handleFavoriteFeed(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+func (s *AppServer) handleFavoriteFeed(ctx context.Context, args map[string]interface{}) (result *MCPToolResult) {
 	feedID, ok := args["feed_id"].(string)
 	if !ok || feedID == "" {
 		return &MCPToolResult{Content: []MCPContent{{Type: "text", Text: "操作失败: 缺少feed_id参数"}}, IsError: true}
@@ -589,16 +632,24 @@ func (s *AppServer) handleFavoriteFeed(ctx context.Context, args map[string]inte
 	}
 	unfavorite, _ := args["unfavorite"].(bool)
 
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue, Tool: toolFavoriteFeed, FeedID: feedID, XsecToken: xsecToken, Unfavorite: unfavorite})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&result)
+
 	var res *ActionResult
 	var err error
 
 	if unfavorite {
-		res, err = s.xiaohongshuService.UnfavoriteFeed(ctx, feedID, xsecToken)
+		res, err = s.writes.UnfavoriteFeed(ctx, feedID, xsecToken)
 	} else {
-		res, err = s.xiaohongshuService.FavoriteFeed(ctx, feedID, xsecToken)
+		res, err = s.writes.FavoriteFeed(ctx, feedID, xsecToken)
 	}
 
 	if err != nil {
+		ticket.fail(err)
 		action := "收藏"
 		if unfavorite {
 			action = "取消收藏"
@@ -614,7 +665,7 @@ func (s *AppServer) handleFavoriteFeed(ctx context.Context, args map[string]inte
 }
 
 // handlePostComment 处理发表评论到Feed
-func (s *AppServer) handlePostComment(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+func (s *AppServer) handlePostComment(ctx context.Context, args map[string]interface{}) (toolResult *MCPToolResult) {
 	logrus.Info("MCP: 发表评论到Feed")
 
 	// 解析参数
@@ -653,9 +704,17 @@ func (s *AppServer) handlePostComment(ctx context.Context, args map[string]inter
 
 	logrus.Infof("MCP: 发表评论 - Feed ID: %s, 内容长度: %d", feedID, len(content))
 
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue, Tool: toolPostComment, FeedID: feedID, XsecToken: xsecToken, Text: content})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&toolResult)
+
 	// 发表评论
-	result, err := s.xiaohongshuService.PostCommentToFeed(ctx, feedID, xsecToken, content)
+	result, err := s.writes.PostCommentToFeed(ctx, feedID, xsecToken, content)
 	if err != nil {
+		ticket.fail(err)
 		return &MCPToolResult{
 			Content: []MCPContent{{
 				Type: "text",
@@ -676,7 +735,7 @@ func (s *AppServer) handlePostComment(ctx context.Context, args map[string]inter
 }
 
 // handleReplyComment 处理回复评论
-func (s *AppServer) handleReplyComment(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+func (s *AppServer) handleReplyComment(ctx context.Context, args map[string]interface{}) (toolResult *MCPToolResult) {
 	logrus.Info("MCP: 回复评论")
 
 	// 解析参数
@@ -727,9 +786,19 @@ func (s *AppServer) handleReplyComment(ctx context.Context, args map[string]inte
 
 	logrus.Infof("MCP: 回复评论 - Feed ID: %s, Comment ID: %s, User ID: %s, 内容长度: %d", feedID, commentID, userID, len(content))
 
+	issue, _ := args["issue"].(string)
+	ticket, rejected := s.gate.admit(ctx, writeSpec{Issue: issue,
+		Tool: toolReplyComment, FeedID: feedID, XsecToken: xsecToken, CommentID: commentID, UserID: userID, Text: content,
+	})
+	if rejected != nil {
+		return rejected
+	}
+	defer ticket.finish(&toolResult)
+
 	// 回复评论
-	result, err := s.xiaohongshuService.ReplyCommentToFeed(ctx, feedID, xsecToken, commentID, userID, content)
+	result, err := s.writes.ReplyCommentToFeed(ctx, feedID, xsecToken, commentID, userID, content)
 	if err != nil {
+		ticket.fail(err)
 		return &MCPToolResult{
 			Content: []MCPContent{{
 				Type: "text",

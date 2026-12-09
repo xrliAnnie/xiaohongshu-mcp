@@ -4,8 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/xpzouying/xiaohongshu-mcp/browser"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,7 +12,7 @@ func TestPublish(t *testing.T) {
 
 	t.Skip("SKIP: 测试发布")
 
-	b := browser.NewBrowser(false)
+	b := newTestBrowser(t, false)
 	defer b.Close()
 
 	page := b.NewPage()

@@ -10,7 +10,6 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/sirupsen/logrus"
-	"github.com/xpzouying/headless_browser"
 	"github.com/xpzouying/xiaohongshu-mcp/browser"
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
 	"github.com/xpzouying/xiaohongshu-mcp/cookies"
@@ -20,7 +19,9 @@ import (
 )
 
 // XiaohongshuService 小红书业务服务
-type XiaohongshuService struct{}
+type XiaohongshuService struct {
+	openLogin func(ctx context.Context) (loginSession, error)
+}
 
 const (
 	shortBrowserOperationTimeout = 90 * time.Second
@@ -29,11 +30,12 @@ const (
 	publishContentTimeout        = 8 * time.Minute
 	publishVideoTimeout          = 15 * time.Minute
 	feedDetailTimeout            = 12 * time.Minute
+	loginScanTimeout             = 4 * time.Minute
 )
 
 // NewXiaohongshuService 创建小红书服务实例
 func NewXiaohongshuService() *XiaohongshuService {
-	return &XiaohongshuService{}
+	return &XiaohongshuService{openLogin: openBrowserLogin}
 }
 
 // PublishRequest 发布请求
@@ -63,11 +65,12 @@ type LoginQrcodeResponse struct {
 
 // PublishResponse 发布响应
 type PublishResponse struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	Images  int    `json:"images"`
-	Status  string `json:"status"`
-	PostID  string `json:"post_id,omitempty"`
+	Title           string `json:"title"`
+	Content         string `json:"content"`
+	Images          int    `json:"images"`
+	Status          string `json:"status"`
+	PostID          string `json:"post_id,omitempty"`
+	LinkUnavailable string `json:"link_unavailable,omitempty"`
 }
 
 // PublishVideoRequest 发布视频请求（仅支持本地单个视频文件）
@@ -83,11 +86,12 @@ type PublishVideoRequest struct {
 
 // PublishVideoResponse 发布视频响应
 type PublishVideoResponse struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	Video   string `json:"video"`
-	Status  string `json:"status"`
-	PostID  string `json:"post_id,omitempty"`
+	Title           string `json:"title"`
+	Content         string `json:"content"`
+	Video           string `json:"video"`
+	Status          string `json:"status"`
+	PostID          string `json:"post_id,omitempty"`
+	LinkUnavailable string `json:"link_unavailable,omitempty"`
 }
 
 // FeedsListResponse Feeds列表响应
@@ -132,7 +136,10 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (*LoginStatus
 	ctx, cancel := context.WithTimeout(ctx, loginOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -153,63 +160,114 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (*LoginStatus
 	return response, nil
 }
 
-// GetLoginQrcode 获取登录的扫码二维码
-func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, loginOperationTimeout)
-	defer cancel()
+// loginSession 是扫码登录用的浏览器会话。
+type loginSession interface {
+	fetchQrcode(ctx context.Context) (string, bool, error)
+	waitForLogin(ctx context.Context) bool
+	save() error
+	close()
+}
 
-	b := newBrowser()
-	var page *rod.Page
+type browserLogin struct {
+	browser *browser.Browser
+	page    *rod.Page
+	action  *xiaohongshu.LoginAction
+	once    sync.Once
+}
+
+// openBrowserLogin 的浏览器寿命跟着 ctx。
+func openBrowserLogin(ctx context.Context) (loginSession, error) {
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	session := &browserLogin{browser: b}
+	opened := false
+	defer func() {
+		if !opened { // NewPage 可能 panic
+			session.close()
+		}
+	}()
+	session.page = b.NewPage()
+	session.action = xiaohongshu.NewLogin(session.page)
+	opened = true
+	return session, nil
+}
+
+func (l *browserLogin) fetchQrcode(ctx context.Context) (string, bool, error) {
+	return l.action.FetchQrcodeImage(ctx)
+}
+
+func (l *browserLogin) waitForLogin(ctx context.Context) bool { return l.action.WaitForLogin(ctx) }
+
+func (l *browserLogin) save() error { return saveCookies(l.page) }
+
+func (l *browserLogin) close() {
+	l.once.Do(func() {
+		if l.page != nil {
+			_ = l.page.Close()
+		}
+		l.browser.Close()
+	})
+}
+
+// GetLoginQrcode 获取登录的扫码二维码。
+// 取到二维码就返回，同一个浏览器交给后台等扫码，所以浏览器挂在后台的 4 分钟 context 上；
+// 取码只用从它派生的短 context，调用方取消时一起停。
+func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeResponse, error) {
+	sessionCtx, cancelSession := context.WithTimeout(context.Background(), loginScanTimeout)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			cancelSession()
+		}
+	}()
+	fetchCtx, cancelFetch := context.WithTimeout(sessionCtx, loginOperationTimeout)
+	defer cancelFetch()
+	stopFollowing := context.AfterFunc(ctx, cancelFetch)
+	defer stopFollowing()
+
+	session, err := s.openLogin(sessionCtx)
+	if err != nil {
+		return nil, err
+	}
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			if page != nil {
-				_ = page.Close()
-			}
-			b.Close()
+			session.close()
+			cancelSession()
 		})
 	}
-	handedOff := false
 	defer func() {
 		if !handedOff {
 			cleanup()
 		}
 	}()
 
-	page = b.NewPage()
-
-	loginAction := xiaohongshu.NewLogin(page)
-
-	img, loggedIn, err := loginAction.FetchQrcodeImage(ctx)
+	img, loggedIn, err := session.fetchQrcode(fetchCtx)
 	if err != nil {
 		return nil, err
 	}
 
-	timeout := 4 * time.Minute
-
+	remaining := "0s"
 	if !loggedIn {
+		if deadline, ok := sessionCtx.Deadline(); ok {
+			remaining = time.Until(deadline).Round(time.Second).String()
+		}
+		handedOff = true
 		go func() {
 			runWithPanicSafeCleanup(cleanup, func() {
-				ctxTimeout, cancel := context.WithTimeout(context.Background(), timeout)
-				defer cancel()
-
-				if loginAction.WaitForLogin(ctxTimeout) {
-					if er := saveCookies(page); er != nil {
+				if session.waitForLogin(sessionCtx) {
+					if er := session.save(); er != nil {
 						logrus.Errorf("failed to save cookies: %v", er)
 					}
 				}
 			})
 		}()
-		handedOff = true
 	}
 
 	return &LoginQrcodeResponse{
-		Timeout: func() string {
-			if loggedIn {
-				return "0s"
-			}
-			return timeout.String()
-		}(),
+		Timeout:    remaining,
 		Img:        img,
 		IsLoggedIn: loggedIn,
 	}, nil
@@ -287,16 +345,19 @@ func (s *XiaohongshuService) PublishContent(ctx context.Context, req *PublishReq
 	}
 
 	// 执行发布
-	if err := s.publishContent(ctx, content); err != nil {
+	receipt, err := s.publishContent(ctx, content)
+	if err != nil {
 		logrus.Errorf("发布内容失败: title=%s %v", content.Title, err)
 		return nil, err
 	}
 
 	response := &PublishResponse{
-		Title:   req.Title,
-		Content: req.Content,
-		Images:  len(imagePaths),
-		Status:  "发布完成",
+		Title:           req.Title,
+		Content:         req.Content,
+		Images:          len(imagePaths),
+		Status:          "发布完成",
+		PostID:          receipt.PostID,
+		LinkUnavailable: receipt.LinkUnavailable,
 	}
 
 	return response, nil
@@ -309,8 +370,11 @@ func (s *XiaohongshuService) processImages(images []string) ([]string, error) {
 }
 
 // publishContent 执行内容发布
-func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohongshu.PublishImageContent) error {
-	b := newBrowser()
+func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohongshu.PublishImageContent) (xiaohongshu.PublishReceipt, error) {
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return xiaohongshu.PublishReceipt{}, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -318,11 +382,11 @@ func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohon
 
 	action, err := xiaohongshu.NewPublishImageAction(page)
 	if err != nil {
-		return err
+		return xiaohongshu.PublishReceipt{}, err
 	}
 
 	// 执行发布
-	return action.Publish(ctx, content)
+	return action.PublishWithReceipt(ctx, content)
 }
 
 // PublishVideo 发布视频（本地文件）
@@ -381,22 +445,28 @@ func (s *XiaohongshuService) PublishVideo(ctx context.Context, req *PublishVideo
 	}
 
 	// 执行发布
-	if err := s.publishVideo(ctx, content); err != nil {
+	receipt, err := s.publishVideo(ctx, content)
+	if err != nil {
 		return nil, err
 	}
 
 	resp := &PublishVideoResponse{
-		Title:   req.Title,
-		Content: req.Content,
-		Video:   req.Video,
-		Status:  "发布完成",
+		Title:           req.Title,
+		Content:         req.Content,
+		Video:           req.Video,
+		Status:          "发布完成",
+		PostID:          receipt.PostID,
+		LinkUnavailable: receipt.LinkUnavailable,
 	}
 	return resp, nil
 }
 
 // publishVideo 执行视频发布
-func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongshu.PublishVideoContent) error {
-	b := newBrowser()
+func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongshu.PublishVideoContent) (xiaohongshu.PublishReceipt, error) {
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return xiaohongshu.PublishReceipt{}, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -404,10 +474,10 @@ func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongs
 
 	action, err := xiaohongshu.NewPublishVideoAction(page)
 	if err != nil {
-		return err
+		return xiaohongshu.PublishReceipt{}, err
 	}
 
-	return action.PublishVideo(ctx, content)
+	return action.PublishVideoWithReceipt(ctx, content)
 }
 
 // ListFeeds 获取Feeds列表
@@ -415,7 +485,10 @@ func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse,
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -443,7 +516,10 @@ func (s *XiaohongshuService) SearchFeeds(ctx context.Context, keyword string, li
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -474,7 +550,10 @@ func (s *XiaohongshuService) GetFeedDetailWithConfig(ctx context.Context, feedID
 	ctx, cancel := context.WithTimeout(ctx, feedDetailTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -502,7 +581,10 @@ func (s *XiaohongshuService) UserProfile(ctx context.Context, userID, xsecToken 
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -529,7 +611,10 @@ func (s *XiaohongshuService) PostCommentToFeed(ctx context.Context, feedID, xsec
 	ctx, cancel := context.WithTimeout(ctx, feedDetailTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -549,7 +634,10 @@ func (s *XiaohongshuService) LikeFeed(ctx context.Context, feedID, xsecToken str
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -567,7 +655,10 @@ func (s *XiaohongshuService) UnlikeFeed(ctx context.Context, feedID, xsecToken s
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -585,7 +676,10 @@ func (s *XiaohongshuService) FavoriteFeed(ctx context.Context, feedID, xsecToken
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -603,7 +697,10 @@ func (s *XiaohongshuService) UnfavoriteFeed(ctx context.Context, feedID, xsecTok
 	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -621,7 +718,10 @@ func (s *XiaohongshuService) ReplyCommentToFeed(ctx context.Context, feedID, xse
 	ctx, cancel := context.WithTimeout(ctx, feedDetailTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -642,8 +742,9 @@ func (s *XiaohongshuService) ReplyCommentToFeed(ctx context.Context, feedID, xse
 	}, nil
 }
 
-func newBrowser() *headless_browser.Browser {
-	return browser.NewBrowser(configs.IsHeadless(), browser.WithBinPath(configs.GetBinPath()))
+// newBrowser 的浏览器寿命跟着这次操作的 context。
+func newBrowser(ctx context.Context) (*browser.Browser, error) {
+	return browser.NewBrowser(ctx, configs.IsHeadless(), browser.WithBinPath(configs.GetBinPath()))
 }
 
 func saveCookies(page *rod.Page) error {
@@ -662,8 +763,11 @@ func saveCookies(page *rod.Page) error {
 }
 
 // withBrowserPage 执行需要浏览器页面的操作的通用函数
-func withBrowserPage(fn func(*rod.Page) error) error {
-	b := newBrowser()
+func withBrowserPage(ctx context.Context, fn func(*rod.Page) error) error {
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -680,7 +784,7 @@ func (s *XiaohongshuService) GetMyProfile(ctx context.Context) (*UserProfileResp
 	var result *xiaohongshu.UserProfileResponse
 	var err error
 
-	err = withBrowserPage(func(page *rod.Page) error {
+	err = withBrowserPage(ctx, func(page *rod.Page) error {
 		action := xiaohongshu.NewUserProfileAction(page)
 		result, err = action.GetMyProfileViaSidebar(ctx)
 		return err
@@ -704,7 +808,10 @@ func (s *XiaohongshuService) ListCollections(ctx context.Context, limit int) ([]
 	ctx, cancel := context.WithTimeout(ctx, savedContentTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -719,7 +826,10 @@ func (s *XiaohongshuService) GetCollectionContent(ctx context.Context, collectio
 	ctx, cancel := context.WithTimeout(ctx, savedContentTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()
@@ -743,7 +853,10 @@ func (s *XiaohongshuService) ListSavedContent(ctx context.Context, limit int) (*
 	ctx, cancel := context.WithTimeout(ctx, savedContentTimeout)
 	defer cancel()
 
-	b := newBrowser()
+	b, err := newBrowser(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer b.Close()
 
 	page := b.NewPage()

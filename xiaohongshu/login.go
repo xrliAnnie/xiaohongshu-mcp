@@ -59,9 +59,40 @@ func (a *LoginAction) Login(ctx context.Context) error {
 
 func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error) {
 	pp := a.page.Context(ctx).Timeout(60 * time.Second)
+	return fetchQrcodeImage(pp, configs.BaseURL()+"/explore", loginQrFlow(configs.IsRednote()))
+}
 
-	// 导航到小红书首页，这会触发二维码弹窗
-	pp.MustNavigate(configs.BaseURL() + "/explore").MustWaitLoad()
+// qrFlow 是从首页到登录二维码要走的步骤。
+type qrFlow struct {
+	clicks []qrStep
+	image  string
+}
+
+type qrStep struct {
+	selector string
+	text     string // JS 正则；空 = 只按选择器
+}
+
+// loginQrFlow：小红书打开首页就弹出登录框；Rednote（FLY-6437）要依次点
+// Log in → Use phone or QR code → QR code 标签，二维码才出来。
+func loginQrFlow(rednote bool) qrFlow {
+	if !rednote {
+		return qrFlow{image: ".login-container .qrcode-img"}
+	}
+	return qrFlow{
+		clicks: []qrStep{
+			{selector: ".login-btn"},
+			{selector: "button, [role=button], .reds-button-new", text: "/phone or QR/i"},
+			{selector: "button", text: `/^\s*QR code\s*$/i`},
+		},
+		// 页面左下角还有一张 App 下载二维码，只认登录框里的。
+		image: ".xhs-login-page .qrcode .qrcode-img",
+	}
+}
+
+func fetchQrcodeImage(pp *rod.Page, url string, flow qrFlow) (string, bool, error) {
+	// 导航到首页
+	pp.MustNavigate(url).MustWaitLoad()
 
 	// 等待一小段时间让页面完全加载
 	time.Sleep(2 * time.Second)
@@ -71,8 +102,16 @@ func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error
 		return "", true, nil
 	}
 
+	for _, step := range flow.clicks {
+		if step.text == "" {
+			pp.MustElement(step.selector).MustClick()
+		} else {
+			pp.MustElementR(step.selector, step.text).MustClick()
+		}
+	}
+
 	// 获取二维码图片
-	src, err := pp.MustElement(".login-container .qrcode-img").Attribute("src")
+	src, err := pp.MustElement(flow.image).Attribute("src")
 	if err != nil {
 		return "", false, errors.Wrap(err, "get qrcode src failed")
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"runtime/debug"
+	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sirupsen/logrus"
@@ -17,9 +18,10 @@ func boolPtr(b bool) *bool { return &b }
 
 // PublishContentArgs 发布内容的参数
 type PublishContentArgs struct {
+	Issue      string   `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	Title      string   `json:"title" jsonschema:"内容标题（小红书限制：最多20个中文字或英文单词）"`
 	Content    string   `json:"content" jsonschema:"正文内容，不包含以#开头的标签内容，所有话题标签都用tags参数来生成和提供即可"`
-	Images     []string `json:"images" jsonschema:"图片路径列表（至少需要1张图片）。支持两种方式：1. HTTP/HTTPS图片链接（自动下载）；2. 本地图片绝对路径（推荐，如:/Users/user/image.jpg）"`
+	Images     []string `json:"images" jsonschema:"图片路径列表（至少需要1张图片）。支持两种方式：1. HTTP/HTTPS图片链接（自动下载）；2. 本地图片绝对路径（本地文件先放进 /Users/Shared/xiaohongshu-mcp/inbox/）"`
 	Tags       []string `json:"tags,omitempty" jsonschema:"话题标签列表（可选参数），如 [美食, 旅行, 生活]"`
 	ScheduleAt string   `json:"schedule_at,omitempty" jsonschema:"定时发布时间（可选），ISO8601格式如 2024-01-20T10:30:00+08:00，支持1小时至14天内。不填则立即发布"`
 	IsOriginal bool     `json:"is_original,omitempty" jsonschema:"是否声明原创（可选），true为声明原创，false或不填则不声明"`
@@ -29,9 +31,10 @@ type PublishContentArgs struct {
 
 // PublishVideoArgs 发布视频的参数（仅支持本地单个视频文件）
 type PublishVideoArgs struct {
+	Issue      string   `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	Title      string   `json:"title" jsonschema:"内容标题（小红书限制：最多20个中文字或英文单词）"`
 	Content    string   `json:"content" jsonschema:"正文内容，不包含以#开头的标签内容，所有话题标签都用tags参数来生成和提供即可"`
-	Video      string   `json:"video" jsonschema:"本地视频绝对路径（仅支持单个视频文件，如:/Users/user/video.mp4）"`
+	Video      string   `json:"video" jsonschema:"本地视频绝对路径（仅支持单个视频文件；本地文件先放进 /Users/Shared/xiaohongshu-mcp/inbox/）"`
 	Tags       []string `json:"tags,omitempty" jsonschema:"话题标签列表（可选参数），如 [美食, 旅行, 生活]"`
 	ScheduleAt string   `json:"schedule_at,omitempty" jsonschema:"定时发布时间（可选），ISO8601格式如 2024-01-20T10:30:00+08:00，支持1小时至14天内。不填则立即发布"`
 	Visibility string   `json:"visibility,omitempty" jsonschema:"可见范围（可选），支持: 公开可见(默认)、仅自己可见、仅互关好友可见。不填则默认公开可见"`
@@ -39,6 +42,10 @@ type PublishVideoArgs struct {
 }
 
 // SearchFeedsArgs 搜索内容的参数
+type DeleteCookiesArgs struct {
+	Issue string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
+}
+
 type SearchFeedsArgs struct {
 	Keyword string       `json:"keyword" jsonschema:"搜索关键词"`
 	Filters FilterOption `json:"filters,omitempty" jsonschema:"筛选选项"`
@@ -73,6 +80,7 @@ type UserProfileArgs struct {
 
 // PostCommentArgs 发表评论的参数
 type PostCommentArgs struct {
+	Issue     string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID    string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	Content   string `json:"content" jsonschema:"评论内容"`
@@ -80,6 +88,7 @@ type PostCommentArgs struct {
 
 // ReplyCommentArgs 回复评论的参数
 type ReplyCommentArgs struct {
+	Issue     string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID    string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	CommentID string `json:"comment_id,omitempty" jsonschema:"目标评论ID，从评论列表获取"`
@@ -89,6 +98,7 @@ type ReplyCommentArgs struct {
 
 // LikeFeedArgs 点赞参数
 type LikeFeedArgs struct {
+	Issue     string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID    string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	Unlike    bool   `json:"unlike,omitempty" jsonschema:"是否取消点赞，true为取消点赞，false或未设置则为点赞"`
@@ -96,6 +106,7 @@ type LikeFeedArgs struct {
 
 // FavoriteFeedArgs 收藏参数
 type FavoriteFeedArgs struct {
+	Issue      string `json:"issue" jsonschema:"这次写属于哪张单，例如 TIDE-123。只收 Ariel 的单（tidal-echo 项目、带 Tidal-Echo 标签）；记录写进这张单在 Ariel 频道的讨论串。只能给单号"`
 	FeedID     string `json:"feed_id" jsonschema:"小红书笔记ID，从Feed列表获取"`
 	XsecToken  string `json:"xsec_token" jsonschema:"访问令牌，从Feed列表的xsecToken字段获取"`
 	Unfavorite bool   `json:"unfavorite,omitempty" jsonschema:"是否取消收藏，true为取消收藏，false或未设置则为收藏"`
@@ -117,25 +128,33 @@ type ListSavedContentArgs struct {
 	Limit int `json:"limit,omitempty" jsonschema:"返回结果数量上限（默认20，最大200）"`
 }
 
-// writeTools 是会操作账号的工具：发帖、评论、回复、点赞、收藏、登出。
-// 只有带写操作凭据的请求能用它们（FLY-6413）。
-var writeTools = []string{
-	"publish_content", "publish_with_video", "post_comment_to_feed",
-	"reply_comment_in_feed", "like_feed", "favorite_feed", "delete_cookies",
+// 两个入口各自只注册这里列明的工具（FLY-6437）。上游以后新加的工具不在名单里，
+// 两个入口都不会出现它，直到有人改名单并评审。
+var readEntryTools = []string{
+	"check_login_status", "get_login_qrcode", "list_feeds", "search_feeds", "get_feed_detail",
+	"user_profile", "list_collections", "get_collection_content", "list_saved_content",
 }
 
-// InitMCPServer 初始化两个 MCP Server：readOnly 去掉 writeTools，full 带全部工具。
-func InitMCPServer(appServer *AppServer) (readOnly, full *mcp.Server) {
-	readOnly = newMCPServer(appServer)
-	readOnly.RemoveTools(writeTools...)
-	full = newMCPServer(appServer)
+// writeTools 是会操作账号的工具：只在写入口，且每次执行都要过写窗口（或逐条批准）。
+var writeTools = []string{
+	toolPublishContent, toolPublishVideo, toolPostComment,
+	toolReplyComment, toolLikeFeed, toolFavoriteFeed, toolDeleteCookies,
+}
+
+func writeEntryTools() []string { return append(slices.Clone(readEntryTools), writeTools...) }
+
+// InitMCPServer 初始化两个 MCP Server：读入口（/mcp）和写入口（/write/mcp）。
+func InitMCPServer(appServer *AppServer) (read, write *mcp.Server) {
+	definitions := toolDefinitions(appServer)
+	read = newMCPServerWith(definitions, readEntryTools)
+	write = newMCPServerWith(definitions, writeEntryTools())
 
 	logrus.Info("MCP Server initialized with official SDK")
 
-	return readOnly, full
+	return read, write
 }
 
-func newMCPServer(appServer *AppServer) *mcp.Server {
+func newMCPServerWith(definitions []toolDefinition, allowed []string) *mcp.Server {
 	// 创建 MCP Server
 	server := mcp.NewServer(
 		&mcp.Implementation{
@@ -145,10 +164,26 @@ func newMCPServer(appServer *AppServer) *mcp.Server {
 		nil,
 	)
 
-	// 注册所有工具
-	registerTools(server, appServer)
+	registerTools(server, definitions, allowed)
 
 	return server
+}
+
+// registerTools 按名单注册工具。
+func registerTools(server *mcp.Server, definitions []toolDefinition, allowed []string) {
+	registered := 0
+	for _, definition := range definitions {
+		if slices.Contains(allowed, definition.name) {
+			definition.add(server)
+			registered++
+		}
+	}
+	logrus.Infof("Registered %d MCP tools", registered)
+}
+
+type toolDefinition struct {
+	name string
+	add  func(*mcp.Server)
 }
 
 func withPanicRecovery[T any](
@@ -183,347 +218,385 @@ func withPanicRecovery[T any](
 	}
 }
 
-// registerTools 注册所有 MCP 工具
-func registerTools(server *mcp.Server, appServer *AppServer) {
-	// 工具 1: 检查登录状态
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "check_login_status",
-			Description: "检查小红书登录状态",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "Check Login Status",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("check_login_status", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleCheckLoginStatus(ctx)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+// toolDefinitions 是所有工具的定义；哪个入口有哪个由名单决定。
+func toolDefinitions(appServer *AppServer) []toolDefinition {
+	return []toolDefinition{
+		// 工具 1: 检查登录状态
+		{name: "check_login_status", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "check_login_status",
+					Description: "检查小红书登录状态",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "Check Login Status",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("check_login_status", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleCheckLoginStatus(ctx)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 2: 获取登录二维码
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "get_login_qrcode",
-			Description: "获取登录二维码（返回 Base64 图片和超时时间）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "Get Login QR Code",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("get_login_qrcode", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleGetLoginQrcode(ctx)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 2: 获取登录二维码
+		{name: "get_login_qrcode", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "get_login_qrcode",
+					Description: "获取登录二维码（返回 Base64 图片和超时时间）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "Get Login QR Code",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("get_login_qrcode", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleGetLoginQrcode(ctx)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 3: 删除 cookies（登录重置）
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "delete_cookies",
-			Description: "删除 cookies 文件，重置登录状态。删除后需要重新登录。",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Delete Cookies",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		withPanicRecovery("delete_cookies", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleDeleteCookies(ctx)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 3: 删除 cookies（登录重置）
+		{name: "delete_cookies", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "delete_cookies",
+					Description: "删除 cookies 文件，重置登录状态。删除后需要重新登录。",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Delete Cookies",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("delete_cookies", func(ctx context.Context, req *mcp.CallToolRequest, args DeleteCookiesArgs) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleDeleteCookies(ctx, args.Issue)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 4: 发布内容
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "publish_content",
-			Description: "发布小红书图文内容",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Publish Content",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		withPanicRecovery("publish_content", func(ctx context.Context, req *mcp.CallToolRequest, args PublishContentArgs) (*mcp.CallToolResult, any, error) {
-			// 转换参数格式到现有的 handler
-			argsMap := map[string]interface{}{
-				"title":       args.Title,
-				"content":     args.Content,
-				"images":      convertStringsToInterfaces(args.Images),
-				"tags":        convertStringsToInterfaces(args.Tags),
-				"schedule_at": args.ScheduleAt,
-				"is_original": args.IsOriginal,
-				"visibility":  args.Visibility,
-				"products":    convertStringsToInterfaces(args.Products),
-			}
-			result := appServer.handlePublishContent(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 4: 发布内容
+		{name: "publish_content", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "publish_content",
+					Description: "发布小红书图文内容",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Publish Content",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("publish_content", func(ctx context.Context, req *mcp.CallToolRequest, args PublishContentArgs) (*mcp.CallToolResult, any, error) {
+					// 转换参数格式到现有的 handler
+					argsMap := map[string]interface{}{
+						"title":       args.Title,
+						"content":     args.Content,
+						"images":      convertStringsToInterfaces(args.Images),
+						"tags":        convertStringsToInterfaces(args.Tags),
+						"schedule_at": args.ScheduleAt,
+						"is_original": args.IsOriginal,
+						"visibility":  args.Visibility,
+						"products":    convertStringsToInterfaces(args.Products),
+					}
+					argsMap["issue"] = args.Issue
+					result := appServer.handlePublishContent(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 5: 获取Feed列表
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "list_feeds",
-			Description: "获取首页 Feeds 列表",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "List Feeds",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("list_feeds", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleListFeeds(ctx)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 5: 获取Feed列表
+		{name: "list_feeds", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "list_feeds",
+					Description: "获取首页 Feeds 列表",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "List Feeds",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("list_feeds", func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleListFeeds(ctx)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 6: 搜索内容
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "search_feeds",
-			Description: "搜索小红书内容（需要已登录）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "Search Feeds",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("search_feeds", func(ctx context.Context, req *mcp.CallToolRequest, args SearchFeedsArgs) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleSearchFeeds(ctx, args)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 6: 搜索内容
+		{name: "search_feeds", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "search_feeds",
+					Description: "搜索小红书内容（需要已登录）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "Search Feeds",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("search_feeds", func(ctx context.Context, req *mcp.CallToolRequest, args SearchFeedsArgs) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleSearchFeeds(ctx, args)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 7: 获取Feed详情
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "get_feed_detail",
-			Description: "获取小红书笔记详情，返回笔记内容、图片、作者信息、互动数据（点赞/收藏/分享数）及评论列表。默认返回前10条一级评论，如需更多评论请设置load_all_comments=true",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "Get Feed Detail",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("get_feed_detail", func(ctx context.Context, req *mcp.CallToolRequest, args FeedDetailArgs) (*mcp.CallToolResult, any, error) {
-			argsMap := map[string]interface{}{
-				"feed_id":           args.FeedID,
-				"xsec_token":        args.XsecToken,
-				"load_all_comments": args.LoadAllComments,
-			}
+		// 工具 7: 获取Feed详情
+		{name: "get_feed_detail", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "get_feed_detail",
+					Description: "获取小红书笔记详情，返回笔记内容、图片、作者信息、互动数据（点赞/收藏/分享数）及评论列表。默认返回前10条一级评论，如需更多评论请设置load_all_comments=true",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "Get Feed Detail",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("get_feed_detail", func(ctx context.Context, req *mcp.CallToolRequest, args FeedDetailArgs) (*mcp.CallToolResult, any, error) {
+					argsMap := map[string]interface{}{
+						"feed_id":           args.FeedID,
+						"xsec_token":        args.XsecToken,
+						"load_all_comments": args.LoadAllComments,
+					}
 
-			// 只有当 load_all_comments=true 时，才处理其他参数
-			if args.LoadAllComments {
-				argsMap["click_more_replies"] = args.ClickMoreReplies
+					// 只有当 load_all_comments=true 时，才处理其他参数
+					if args.LoadAllComments {
+						argsMap["click_more_replies"] = args.ClickMoreReplies
 
-				// 设置评论数量限制，默认20
-				limit := args.Limit
-				if limit <= 0 {
-					limit = 20
-				}
-				argsMap["max_comment_items"] = limit
+						// 设置评论数量限制，默认20
+						limit := args.Limit
+						if limit <= 0 {
+							limit = 20
+						}
+						argsMap["max_comment_items"] = limit
 
-				// 设置回复数量阈值，默认10
-				replyLimit := args.ReplyLimit
-				if replyLimit <= 0 {
-					replyLimit = 10
-				}
-				argsMap["max_replies_threshold"] = replyLimit
+						// 设置回复数量阈值，默认10
+						replyLimit := args.ReplyLimit
+						if replyLimit <= 0 {
+							replyLimit = 10
+						}
+						argsMap["max_replies_threshold"] = replyLimit
 
-				if args.ScrollSpeed != "" {
-					argsMap["scroll_speed"] = args.ScrollSpeed
-				}
-			}
+						if args.ScrollSpeed != "" {
+							argsMap["scroll_speed"] = args.ScrollSpeed
+						}
+					}
 
-			result := appServer.handleGetFeedDetail(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+					result := appServer.handleGetFeedDetail(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 8: 获取用户主页
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "user_profile",
-			Description: "获取指定的小红书用户主页，返回用户基本信息，关注、粉丝、获赞量及其笔记内容",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "User Profile",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("user_profile", func(ctx context.Context, req *mcp.CallToolRequest, args UserProfileArgs) (*mcp.CallToolResult, any, error) {
-			argsMap := map[string]interface{}{
-				"user_id":    args.UserID,
-				"xsec_token": args.XsecToken,
-			}
-			result := appServer.handleUserProfile(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 8: 获取用户主页
+		{name: "user_profile", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "user_profile",
+					Description: "获取指定的小红书用户主页，返回用户基本信息，关注、粉丝、获赞量及其笔记内容",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "User Profile",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("user_profile", func(ctx context.Context, req *mcp.CallToolRequest, args UserProfileArgs) (*mcp.CallToolResult, any, error) {
+					argsMap := map[string]interface{}{
+						"user_id":    args.UserID,
+						"xsec_token": args.XsecToken,
+					}
+					result := appServer.handleUserProfile(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 9: 发表评论
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "post_comment_to_feed",
-			Description: "发表评论到小红书笔记",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Post Comment",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		withPanicRecovery("post_comment_to_feed", func(ctx context.Context, req *mcp.CallToolRequest, args PostCommentArgs) (*mcp.CallToolResult, any, error) {
-			argsMap := map[string]interface{}{
-				"feed_id":    args.FeedID,
-				"xsec_token": args.XsecToken,
-				"content":    args.Content,
-			}
-			result := appServer.handlePostComment(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 9: 发表评论
+		{name: "post_comment_to_feed", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "post_comment_to_feed",
+					Description: "发表评论到小红书笔记",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Post Comment",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("post_comment_to_feed", func(ctx context.Context, req *mcp.CallToolRequest, args PostCommentArgs) (*mcp.CallToolResult, any, error) {
+					argsMap := map[string]interface{}{
+						"feed_id":    args.FeedID,
+						"xsec_token": args.XsecToken,
+						"content":    args.Content,
+					}
+					argsMap["issue"] = args.Issue
+					result := appServer.handlePostComment(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 10: 回复评论
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "reply_comment_in_feed",
-			Description: "回复小红书笔记下的指定评论",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Reply Comment",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		func(ctx context.Context, req *mcp.CallToolRequest, args ReplyCommentArgs) (*mcp.CallToolResult, any, error) {
-			if args.CommentID == "" && args.UserID == "" {
-				return &mcp.CallToolResult{
-					IsError: true,
-					Content: []mcp.Content{&mcp.TextContent{Text: "缺少 comment_id 或 user_id"}},
-				}, nil, nil
-			}
+		// 工具 10: 回复评论
+		{name: "reply_comment_in_feed", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "reply_comment_in_feed",
+					Description: "回复小红书笔记下的指定评论",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Reply Comment",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("reply_comment_in_feed", func(ctx context.Context, req *mcp.CallToolRequest, args ReplyCommentArgs) (*mcp.CallToolResult, any, error) {
+					if args.CommentID == "" && args.UserID == "" {
+						return &mcp.CallToolResult{
+							IsError: true,
+							Content: []mcp.Content{&mcp.TextContent{Text: "缺少 comment_id 或 user_id"}},
+						}, nil, nil
+					}
 
-			argsMap := map[string]interface{}{
-				"feed_id":    args.FeedID,
-				"xsec_token": args.XsecToken,
-				"comment_id": args.CommentID,
-				"user_id":    args.UserID,
-				"content":    args.Content,
-			}
-			result := appServer.handleReplyComment(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		},
-	)
+					argsMap := map[string]interface{}{
+						"feed_id":    args.FeedID,
+						"xsec_token": args.XsecToken,
+						"comment_id": args.CommentID,
+						"user_id":    args.UserID,
+						"content":    args.Content,
+					}
+					argsMap["issue"] = args.Issue
+					result := appServer.handleReplyComment(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 11: 发布视频（仅本地文件）
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "publish_with_video",
-			Description: "发布小红书视频内容（仅支持本地单个视频文件）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Publish Video",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		withPanicRecovery("publish_with_video", func(ctx context.Context, req *mcp.CallToolRequest, args PublishVideoArgs) (*mcp.CallToolResult, any, error) {
-			argsMap := map[string]interface{}{
-				"title":       args.Title,
-				"content":     args.Content,
-				"video":       args.Video,
-				"tags":        convertStringsToInterfaces(args.Tags),
-				"schedule_at": args.ScheduleAt,
-				"visibility":  args.Visibility,
-				"products":    convertStringsToInterfaces(args.Products),
-			}
-			result := appServer.handlePublishVideo(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 11: 发布视频（仅本地文件）
+		{name: "publish_with_video", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "publish_with_video",
+					Description: "发布小红书视频内容（仅支持本地单个视频文件）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Publish Video",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("publish_with_video", func(ctx context.Context, req *mcp.CallToolRequest, args PublishVideoArgs) (*mcp.CallToolResult, any, error) {
+					argsMap := map[string]interface{}{
+						"title":       args.Title,
+						"content":     args.Content,
+						"video":       args.Video,
+						"tags":        convertStringsToInterfaces(args.Tags),
+						"schedule_at": args.ScheduleAt,
+						"visibility":  args.Visibility,
+						"products":    convertStringsToInterfaces(args.Products),
+					}
+					argsMap["issue"] = args.Issue
+					result := appServer.handlePublishVideo(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 12: 点赞笔记
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "like_feed",
-			Description: "为指定笔记点赞或取消点赞（如已点赞将跳过点赞，如未点赞将跳过取消点赞）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Like Feed",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		withPanicRecovery("like_feed", func(ctx context.Context, req *mcp.CallToolRequest, args LikeFeedArgs) (*mcp.CallToolResult, any, error) {
-			argsMap := map[string]interface{}{
-				"feed_id":    args.FeedID,
-				"xsec_token": args.XsecToken,
-				"unlike":     args.Unlike,
-			}
-			result := appServer.handleLikeFeed(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 12: 点赞笔记
+		{name: "like_feed", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "like_feed",
+					Description: "为指定笔记点赞或取消点赞（如已点赞将跳过点赞，如未点赞将跳过取消点赞）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Like Feed",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("like_feed", func(ctx context.Context, req *mcp.CallToolRequest, args LikeFeedArgs) (*mcp.CallToolResult, any, error) {
+					argsMap := map[string]interface{}{
+						"feed_id":    args.FeedID,
+						"xsec_token": args.XsecToken,
+						"unlike":     args.Unlike,
+					}
+					argsMap["issue"] = args.Issue
+					result := appServer.handleLikeFeed(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 13: 收藏笔记
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "favorite_feed",
-			Description: "收藏指定笔记或取消收藏（如已收藏将跳过收藏，如未收藏将跳过取消收藏）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:           "Favorite Feed",
-				DestructiveHint: boolPtr(true),
-			},
-		},
-		withPanicRecovery("favorite_feed", func(ctx context.Context, req *mcp.CallToolRequest, args FavoriteFeedArgs) (*mcp.CallToolResult, any, error) {
-			argsMap := map[string]interface{}{
-				"feed_id":    args.FeedID,
-				"xsec_token": args.XsecToken,
-				"unfavorite": args.Unfavorite,
-			}
-			result := appServer.handleFavoriteFeed(ctx, argsMap)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 13: 收藏笔记
+		{name: "favorite_feed", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "favorite_feed",
+					Description: "收藏指定笔记或取消收藏（如已收藏将跳过收藏，如未收藏将跳过取消收藏）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:           "Favorite Feed",
+						DestructiveHint: boolPtr(true),
+					},
+				},
+				withPanicRecovery("favorite_feed", func(ctx context.Context, req *mcp.CallToolRequest, args FavoriteFeedArgs) (*mcp.CallToolResult, any, error) {
+					argsMap := map[string]interface{}{
+						"feed_id":    args.FeedID,
+						"xsec_token": args.XsecToken,
+						"unfavorite": args.Unfavorite,
+					}
+					argsMap["issue"] = args.Issue
+					result := appServer.handleFavoriteFeed(ctx, argsMap)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 14: 列出收藏夹
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "list_collections",
-			Description: "列出当前登录用户的所有收藏夹（需要已登录）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "List Collections",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("list_collections", func(ctx context.Context, req *mcp.CallToolRequest, args ListCollectionsArgs) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleListCollections(ctx, args)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 14: 列出收藏夹
+		{name: "list_collections", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "list_collections",
+					Description: "列出当前登录用户的所有收藏夹（需要已登录）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "List Collections",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("list_collections", func(ctx context.Context, req *mcp.CallToolRequest, args ListCollectionsArgs) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleListCollections(ctx, args)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 15: 获取收藏夹内容
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "get_collection_content",
-			Description: "获取指定收藏夹中的笔记列表（需要已登录）。collection_id 从 list_collections 获取",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "Get Collection Content",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("get_collection_content", func(ctx context.Context, req *mcp.CallToolRequest, args GetCollectionContentArgs) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleGetCollectionContent(ctx, args)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
+		// 工具 15: 获取收藏夹内容
+		{name: "get_collection_content", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "get_collection_content",
+					Description: "获取指定收藏夹中的笔记列表（需要已登录）。collection_id 从 list_collections 获取",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "Get Collection Content",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("get_collection_content", func(ctx context.Context, req *mcp.CallToolRequest, args GetCollectionContentArgs) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleGetCollectionContent(ctx, args)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
 
-	// 工具 16: 列出全部收藏内容
-	mcp.AddTool(server,
-		&mcp.Tool{
-			Name:        "list_saved_content",
-			Description: "获取当前登录用户的全部收藏内容（不分收藏夹，需要已登录）",
-			Annotations: &mcp.ToolAnnotations{
-				Title:        "List Saved Content",
-				ReadOnlyHint: true,
-			},
-		},
-		withPanicRecovery("list_saved_content", func(ctx context.Context, req *mcp.CallToolRequest, args ListSavedContentArgs) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleListSavedContent(ctx, args)
-			return convertToMCPResult(result), nil, nil
-		}),
-	)
-
-	logrus.Infof("Registered %d MCP tools", 16)
+		// 工具 16: 列出全部收藏内容
+		{name: "list_saved_content", add: func(server *mcp.Server) {
+			mcp.AddTool(server,
+				&mcp.Tool{
+					Name:        "list_saved_content",
+					Description: "获取当前登录用户的全部收藏内容（不分收藏夹，需要已登录）",
+					Annotations: &mcp.ToolAnnotations{
+						Title:        "List Saved Content",
+						ReadOnlyHint: true,
+					},
+				},
+				withPanicRecovery("list_saved_content", func(ctx context.Context, req *mcp.CallToolRequest, args ListSavedContentArgs) (*mcp.CallToolResult, any, error) {
+					result := appServer.handleListSavedContent(ctx, args)
+					return convertToMCPResult(result), nil, nil
+				}),
+			)
+		}},
+	}
 }
 
 // convertToMCPResult 将自定义的 MCPToolResult 转换为官方 SDK 的格式
