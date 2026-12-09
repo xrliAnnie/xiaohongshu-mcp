@@ -71,14 +71,19 @@ func NewPublishImageAction(page *rod.Page) (*PublishAction, error) {
 }
 
 func (p *PublishAction) Publish(ctx context.Context, content PublishImageContent) error {
+	_, err := p.PublishWithReceipt(ctx, content)
+	return err
+}
+
+func (p *PublishAction) PublishWithReceipt(ctx context.Context, content PublishImageContent) (PublishReceipt, error) {
 	if len(content.ImagePaths) == 0 {
-		return errors.New("图片不能为空")
+		return PublishReceipt{}, errors.New("图片不能为空")
 	}
 
 	page := p.page.Context(ctx).Timeout(300 * time.Second)
 
 	if err := uploadImages(page, content.ImagePaths); err != nil {
-		return errors.Wrap(err, "小红书上传图片失败")
+		return PublishReceipt{}, errors.Wrap(err, "小红书上传图片失败")
 	}
 
 	tags := content.Tags
@@ -89,11 +94,12 @@ func (p *PublishAction) Publish(ctx context.Context, content PublishImageContent
 
 	logrus.Infof("发布内容: title=%s, images=%v, tags=%v, schedule=%v, original=%v, visibility=%s, products=%v", content.Title, len(content.ImagePaths), tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products)
 
-	if err := submitPublish(page, content.Title, content.Content, tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products); err != nil {
-		return errors.Wrap(err, "小红书发布失败")
+	if err := preparePublish(page, content.Title, content.Content, tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products); err != nil {
+		return PublishReceipt{}, errors.Wrap(err, "小红书发布失败")
 	}
 
-	return nil
+	receipt, err := submitPublishAndReadReceipt(page)
+	return receipt, errors.Wrap(err, "小红书发布失败")
 }
 
 func removePopCover(page *rod.Page) {
@@ -273,7 +279,7 @@ func waitForUploadComplete(page *rod.Page, expectedCount int) error {
 	return errors.Errorf("第%d张图片上传超时(60s)，请检查网络连接和图片大小", expectedCount)
 }
 
-func submitPublish(page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string) error {
+func preparePublish(page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string) error {
 	titleElem, err := page.Element("div.d-input input")
 	if err != nil {
 		return errors.Wrap(err, "查找标题输入框失败")
@@ -340,11 +346,6 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 		return errors.Wrap(err, "绑定商品失败")
 	}
 
-	if err := clickPublishButton(page); err != nil {
-		return err
-	}
-
-	time.Sleep(3 * time.Second)
 	return nil
 }
 
@@ -353,12 +354,7 @@ type publishButton struct {
 	isWidget bool
 }
 
-func clickPublishButton(page *rod.Page) error {
-	btn, err := waitForPublishButtonClickable(page, 15*time.Second)
-	if err != nil {
-		return err
-	}
-
+func clickPublishButton(page *rod.Page, btn *publishButton) error {
 	if btn.isWidget {
 		return clickPublishWidget(page, btn.elem)
 	}

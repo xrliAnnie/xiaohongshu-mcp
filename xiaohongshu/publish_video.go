@@ -52,20 +52,26 @@ func NewPublishVideoAction(page *rod.Page) (*PublishAction, error) {
 
 // PublishVideo 上传视频并提交
 func (p *PublishAction) PublishVideo(ctx context.Context, content PublishVideoContent) error {
+	_, err := p.PublishVideoWithReceipt(ctx, content)
+	return err
+}
+
+func (p *PublishAction) PublishVideoWithReceipt(ctx context.Context, content PublishVideoContent) (PublishReceipt, error) {
 	if content.VideoPath == "" {
-		return errors.New("视频不能为空")
+		return PublishReceipt{}, errors.New("视频不能为空")
 	}
 
 	page := p.page.Context(ctx).Timeout(300 * time.Second)
 
 	if err := uploadVideo(page, content.VideoPath); err != nil {
-		return errors.Wrap(err, "小红书上传视频失败")
+		return PublishReceipt{}, errors.Wrap(err, "小红书上传视频失败")
 	}
 
-	if err := submitPublishVideo(page, content.Title, content.Content, content.Tags, content.ScheduleTime, content.Visibility, content.Products); err != nil {
-		return errors.Wrap(err, "小红书发布失败")
+	if err := preparePublishVideo(page, content.Title, content.Content, content.Tags, content.ScheduleTime, content.Visibility, content.Products); err != nil {
+		return PublishReceipt{}, errors.Wrap(err, "小红书发布失败")
 	}
-	return nil
+	receipt, err := submitPublishAndReadReceipt(page)
+	return receipt, errors.Wrap(err, "小红书发布失败")
 }
 
 // uploadVideo 上传单个本地视频
@@ -98,8 +104,8 @@ func uploadVideo(page *rod.Page, videoPath string) error {
 	return nil
 }
 
-// submitPublishVideo 填写标题、正文、标签并点击发布（等待按钮可点击后再提交）
-func submitPublishVideo(page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, visibility string, products []string) error {
+// preparePublishVideo 填写标题、正文、标签和发布选项
+func preparePublishVideo(page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, visibility string, products []string) error {
 	// 标题
 	titleElem, err := page.Element("div.d-input input")
 	if err != nil {
@@ -145,10 +151,5 @@ func submitPublishVideo(page *rod.Page, title, content string, tags []string, sc
 		return errors.Wrap(err, "绑定商品失败")
 	}
 
-	if err := clickPublishButton(page); err != nil {
-		return err
-	}
-
-	time.Sleep(3 * time.Second)
 	return nil
 }

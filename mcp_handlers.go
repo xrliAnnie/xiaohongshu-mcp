@@ -204,6 +204,8 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 		}
 	}
 
+	ticket.postID = result.PostID
+	ticket.linkUnavailable = result.LinkUnavailable
 	resultText := fmt.Sprintf("内容发布成功: %+v", result)
 	return &MCPToolResult{
 		Content: []MCPContent{{
@@ -288,6 +290,8 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 		}
 	}
 
+	ticket.postID = result.PostID
+	ticket.linkUnavailable = result.LinkUnavailable
 	resultText := fmt.Sprintf("视频发布成功: %+v", result)
 	return &MCPToolResult{
 		Content: []MCPContent{{

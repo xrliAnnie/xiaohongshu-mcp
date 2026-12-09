@@ -48,11 +48,17 @@ func failureCategory(cause any) string {
 	return "操作失败"
 }
 
-func successNote(spec writeSpec) string {
+func successNote(spec writeSpec, postID, linkUnavailable string) string {
 	const done = "服务返回：成功"
 	switch spec.Tool {
 	case toolPublishContent, toolPublishVideo:
-		return done + "（没确认上线，以主页为准）"
+		if postID != "" {
+			return done + "（没确认上线，以主页为准） · 笔记 " + noteURL(postID)
+		}
+		if linkUnavailable == "" {
+			linkUnavailable = "发布回包没有有效的笔记 ID"
+		}
+		return done + "（发布成功，链接未取到：" + linkUnavailable + "；以主页为准，请勿重发）"
 	case toolLikeFeed:
 		if spec.Unlike {
 			return done + "（本来就没赞时不会改变）"

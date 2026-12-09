@@ -372,12 +372,14 @@ func (m *mediaStore) copyFromInbox(ctx context.Context, name, destination string
 
 // writeTicket 一次放行过的写：执行用它里面的参数和媒体，结束时记一条。
 type writeTicket struct {
-	gate      *writeGate
-	spec      writeSpec
-	media     *stagedMedia
-	window    *openWindow // nil = 逐条批准
-	requestID string
-	cause     error // 执行返回的错误
+	gate            *writeGate
+	spec            writeSpec
+	media           *stagedMedia
+	window          *openWindow // nil = 逐条批准
+	requestID       string
+	postID          string
+	linkUnavailable string
+	cause           error // 执行返回的错误
 }
 
 func (t *writeTicket) mediaPaths() []string { return t.media.paths }
@@ -526,7 +528,7 @@ func (t *writeTicket) finish(result **MCPToolResult) {
 		t.media.remove()
 		panic(recovered)
 	}
-	outcome := successNote(t.spec)
+	outcome := successNote(t.spec, t.postID, t.linkUnavailable)
 	if *result == nil || (*result).IsError || t.cause != nil {
 		outcome = failureNote(failureCategory(t.cause))
 	}

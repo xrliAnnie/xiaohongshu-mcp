@@ -178,9 +178,9 @@ func TestWriteGateRecordTextPerAction(t *testing.T) {
 		parts []string
 	}{
 		{"publish_content", map[string]any{"title": "新帖", "content": "正文", "images": []any{image, "https://example.invalid/b.jpg"}},
-			[]string{"发帖 · ", "标题「新帖」", "图片 2 张", "公开可见", "服务返回：成功（没确认上线，以主页为准）"}},
+			[]string{"发帖 · ", "标题「新帖」", "图片 2 张", "公开可见", "服务返回：成功（发布成功，链接未取到：发布回包没有有效的笔记 ID；以主页为准，请勿重发）"}},
 		{"publish_with_video", map[string]any{"title": "视频", "content": "正文", "video": video, "visibility": "仅自己可见"},
-			[]string{"发视频 · ", "标题「视频」", "视频 1 个", "仅自己可见", "服务返回：成功（没确认上线，以主页为准）"}},
+			[]string{"发视频 · ", "标题「视频」", "视频 1 个", "仅自己可见", "服务返回：成功（发布成功，链接未取到：发布回包没有有效的笔记 ID；以主页为准，请勿重发）"}},
 		{"reply_comment_in_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken, "user_id": "u9", "content": "回你"},
 			[]string{"回复评论 · ", "回复用户 u9 的评论", "「回你」", "服务返回：成功"}},
 		{"like_feed", map[string]any{"feed_id": testFeedID, "xsec_token": testXsecToken},
@@ -215,6 +215,81 @@ func TestWriteGateRecordTextPerAction(t *testing.T) {
 	want := "publish_content,publish_with_video,reply_comment_in_feed,like,unlike,favorite,unfavorite,delete_cookies"
 	if strings.Join(ops, ",") != want {
 		t.Errorf("executed = %v", ops)
+	}
+}
+
+func TestPublishIssueRecordLinkFLY7338(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, postID          string
+		perAction, scheduled, fails bool
+	}{
+		{"image", "publish_content", "64f1a2b3c4d5e6f7a8b9c0d1", false, false, false},
+		{"video", "publish_with_video", "64f1a2b3c4d5e6f7a8b9c0d2", true, false, false},
+		{"scheduled with no ID", "publish_with_video", "", false, true, false},
+		{"success without ID", "publish_content", "", false, false, false},
+		{"executor error", "publish_content", "", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, rigOptions{perAction: tc.perAction})
+			if !tc.perAction {
+				r.openWindow("")
+			}
+			r.writes.set(func() {
+				r.writes.postID = tc.postID
+				if tc.fails {
+					r.writes.err = errors.New("fixture publish failed")
+				}
+			})
+			file, _ := r.inboxFile("media.bin", "media")
+			args := map[string]any{"title": "本次发布", "content": "正文"}
+			if tc.tool == "publish_content" {
+				args["images"] = []any{file}
+			} else {
+				args["video"] = file
+			}
+			if tc.scheduled {
+				args["schedule_at"] = "2027-01-02T03:04:05+08:00"
+			}
+			before := len(r.bridge.messages())
+			session := r.client(testContext(t))
+			var reply toolReply
+			if tc.perAction {
+				done := r.callAsync(session, tc.tool, args)
+				r.duo.waitPush()
+				r.duo.approve()
+				reply = waitReply(t, done)
+			} else {
+				reply = r.call(session, tc.tool, args)
+			}
+			records := r.bridge.messages()[before:]
+			if len(records) != 1 || len(r.writes.calls()) != 1 || reply.IsError != tc.fails {
+				t.Fatalf("want one publish and one record, reply=%+v records=%v", reply, records)
+			}
+			record := records[0]
+			if !strings.Contains(record, "标题「本次发布」") || !strings.Contains(record, r.clock.Now().Local().Format("01-02 15:04")) {
+				t.Errorf("missing action details: %s", record)
+			}
+			switch {
+			case tc.fails:
+				if strings.Contains(record, "链接未取到") || !strings.Contains(record, "服务报错") {
+					t.Errorf("failure misreported: %s", record)
+				}
+			case tc.postID != "":
+				if !strings.Contains(reply.Text, tc.postID) || !strings.Contains(record, "https://www.xiaohongshu.com/explore/"+tc.postID) {
+					t.Errorf("result or record has no link for new note: reply=%+v record=%s", reply, record)
+				}
+			default:
+				if !strings.Contains(record, "发布成功，链接未取到") || !strings.Contains(record, "回包") {
+					t.Errorf("missing-link result absent: %s", record)
+				}
+				if tc.scheduled && !strings.Contains(record, "定时 2027-01-02T03:04:05+08:00") {
+					t.Errorf("schedule lost: %s", record)
+				}
+			}
+			if tc.perAction && !strings.Contains(record, "逐条批准 ") || !tc.perAction && !strings.Contains(record, "写窗口 ") {
+				t.Errorf("missing approval attribution: %s", record)
+			}
+		})
 	}
 }
 

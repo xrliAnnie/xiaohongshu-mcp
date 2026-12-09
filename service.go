@@ -65,11 +65,12 @@ type LoginQrcodeResponse struct {
 
 // PublishResponse 发布响应
 type PublishResponse struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	Images  int    `json:"images"`
-	Status  string `json:"status"`
-	PostID  string `json:"post_id,omitempty"`
+	Title           string `json:"title"`
+	Content         string `json:"content"`
+	Images          int    `json:"images"`
+	Status          string `json:"status"`
+	PostID          string `json:"post_id,omitempty"`
+	LinkUnavailable string `json:"link_unavailable,omitempty"`
 }
 
 // PublishVideoRequest 发布视频请求（仅支持本地单个视频文件）
@@ -85,11 +86,12 @@ type PublishVideoRequest struct {
 
 // PublishVideoResponse 发布视频响应
 type PublishVideoResponse struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	Video   string `json:"video"`
-	Status  string `json:"status"`
-	PostID  string `json:"post_id,omitempty"`
+	Title           string `json:"title"`
+	Content         string `json:"content"`
+	Video           string `json:"video"`
+	Status          string `json:"status"`
+	PostID          string `json:"post_id,omitempty"`
+	LinkUnavailable string `json:"link_unavailable,omitempty"`
 }
 
 // FeedsListResponse Feeds列表响应
@@ -343,16 +345,19 @@ func (s *XiaohongshuService) PublishContent(ctx context.Context, req *PublishReq
 	}
 
 	// 执行发布
-	if err := s.publishContent(ctx, content); err != nil {
+	receipt, err := s.publishContent(ctx, content)
+	if err != nil {
 		logrus.Errorf("发布内容失败: title=%s %v", content.Title, err)
 		return nil, err
 	}
 
 	response := &PublishResponse{
-		Title:   req.Title,
-		Content: req.Content,
-		Images:  len(imagePaths),
-		Status:  "发布完成",
+		Title:           req.Title,
+		Content:         req.Content,
+		Images:          len(imagePaths),
+		Status:          "发布完成",
+		PostID:          receipt.PostID,
+		LinkUnavailable: receipt.LinkUnavailable,
 	}
 
 	return response, nil
@@ -365,10 +370,10 @@ func (s *XiaohongshuService) processImages(images []string) ([]string, error) {
 }
 
 // publishContent 执行内容发布
-func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohongshu.PublishImageContent) error {
+func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohongshu.PublishImageContent) (xiaohongshu.PublishReceipt, error) {
 	b, err := newBrowser(ctx)
 	if err != nil {
-		return err
+		return xiaohongshu.PublishReceipt{}, err
 	}
 	defer b.Close()
 
@@ -377,11 +382,11 @@ func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohon
 
 	action, err := xiaohongshu.NewPublishImageAction(page)
 	if err != nil {
-		return err
+		return xiaohongshu.PublishReceipt{}, err
 	}
 
 	// 执行发布
-	return action.Publish(ctx, content)
+	return action.PublishWithReceipt(ctx, content)
 }
 
 // PublishVideo 发布视频（本地文件）
@@ -440,24 +445,27 @@ func (s *XiaohongshuService) PublishVideo(ctx context.Context, req *PublishVideo
 	}
 
 	// 执行发布
-	if err := s.publishVideo(ctx, content); err != nil {
+	receipt, err := s.publishVideo(ctx, content)
+	if err != nil {
 		return nil, err
 	}
 
 	resp := &PublishVideoResponse{
-		Title:   req.Title,
-		Content: req.Content,
-		Video:   req.Video,
-		Status:  "发布完成",
+		Title:           req.Title,
+		Content:         req.Content,
+		Video:           req.Video,
+		Status:          "发布完成",
+		PostID:          receipt.PostID,
+		LinkUnavailable: receipt.LinkUnavailable,
 	}
 	return resp, nil
 }
 
 // publishVideo 执行视频发布
-func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongshu.PublishVideoContent) error {
+func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongshu.PublishVideoContent) (xiaohongshu.PublishReceipt, error) {
 	b, err := newBrowser(ctx)
 	if err != nil {
-		return err
+		return xiaohongshu.PublishReceipt{}, err
 	}
 	defer b.Close()
 
@@ -466,10 +474,10 @@ func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongs
 
 	action, err := xiaohongshu.NewPublishVideoAction(page)
 	if err != nil {
-		return err
+		return xiaohongshu.PublishReceipt{}, err
 	}
 
-	return action.PublishVideo(ctx, content)
+	return action.PublishVideoWithReceipt(ctx, content)
 }
 
 // ListFeeds 获取Feeds列表

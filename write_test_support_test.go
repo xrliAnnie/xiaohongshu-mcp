@@ -457,6 +457,7 @@ type writeCall struct {
 type fakeWrites struct {
 	mu        sync.Mutex
 	got       []writeCall
+	postID    string
 	err       error
 	panicWith any
 	during    func() // 在“执行中”回调
@@ -510,14 +511,18 @@ func (f *fakeWrites) PublishContent(_ context.Context, req *PublishRequest) (*Pu
 	if err := f.record(writeCall{Op: "publish_content", Publish: *req}, req.Images); err != nil {
 		return nil, err
 	}
-	return &PublishResponse{Title: req.Title, Status: "发布完成"}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &PublishResponse{Title: req.Title, Status: "发布完成", PostID: f.postID}, nil
 }
 
 func (f *fakeWrites) PublishVideo(_ context.Context, req *PublishVideoRequest) (*PublishVideoResponse, error) {
 	if err := f.record(writeCall{Op: "publish_with_video", Video: *req}, []string{req.Video}); err != nil {
 		return nil, err
 	}
-	return &PublishVideoResponse{Title: req.Title, Status: "发布完成"}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &PublishVideoResponse{Title: req.Title, Status: "发布完成", PostID: f.postID}, nil
 }
 
 func (f *fakeWrites) PostCommentToFeed(_ context.Context, feedID, xsecToken, content string) (*PostCommentResponse, error) {
