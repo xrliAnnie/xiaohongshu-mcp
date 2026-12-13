@@ -19,20 +19,30 @@ func NewLogin(page *rod.Page) *LoginAction {
 
 func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	pp := a.page.Context(ctx).Timeout(60 * time.Second)
-	pp.MustNavigate(configs.BaseURL() + "/explore").MustWaitLoad()
+	defer pp.CancelTimeout()
+	if err := pp.Navigate(configs.BaseURL() + "/explore"); err != nil {
+		return false, browserStepError(ctx, a.page, "打开首页", err)
+	}
 
-	time.Sleep(1 * time.Second)
+	// 和收藏夹一样先等页面稳定，但慢资源不能耗尽登录检查的时间。
+	stable := pp.Timeout(2 * time.Second)
+	err := stable.WaitStable(time.Second)
+	stable.CancelTimeout()
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return false, browserStepError(ctx, a.page, "等待首页稳定", err)
+	}
 
-	exists, _, err := pp.Has(`.main-container .user .link-wrapper .channel`)
+	const sidebar = ".main-container .user .link-wrapper .channel"
+	err = pp.Wait(rod.Eval(`(selector) =>
+		document.readyState === 'complete' || !!document.querySelector(selector)`, sidebar))
 	if err != nil {
-		return false, errors.Wrap(err, "check login status failed")
+		return false, browserStepError(ctx, a.page, "等待登录状态", err)
 	}
-
-	if !exists {
-		return false, errors.Wrap(err, "login status element not found")
+	exists, _, err := pp.Has(sidebar)
+	if err != nil {
+		return false, browserStepError(ctx, a.page, "读取登录状态", err)
 	}
-
-	return true, nil
+	return exists, nil
 }
 
 func (a *LoginAction) Login(ctx context.Context) error {

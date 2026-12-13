@@ -115,39 +115,49 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 	}
 
 	page := s.page.Context(ctx).Timeout(60 * time.Second)
+	defer page.CancelTimeout()
 
-	searchURL := makeSearchURL(keyword)
-	page.MustNavigate(searchURL)
-	page.MustWaitStable()
-
-	page.MustWait(`() => window.__INITIAL_STATE__ !== undefined`)
+	if err := page.Navigate(makeSearchURL(keyword)); err != nil {
+		return nil, browserStepError(ctx, s.page, "打开搜索页", err)
+	}
+	if err := page.Wait(rod.Eval(searchReadyJS, keyword)); err != nil {
+		return nil, browserStepError(ctx, s.page, "等待当前搜索结果", err)
+	}
 
 	if len(pending) > 0 {
-		// 悬停在筛选按钮上展开面板
-		filterButton := page.MustElement(`div.filter`)
-		filterButton.MustHover()
-
-		// 等待筛选面板出现
-		page.MustWait(`() => document.querySelector('div.filter-panel') !== null`)
+		filterButton, err := page.Element("div.filter")
+		if err != nil {
+			return nil, browserStepError(ctx, s.page, "等待筛选按钮", err)
+		}
+		if err := filterButton.Hover(); err != nil {
+			return nil, browserStepError(ctx, s.page, "展开筛选面板", err)
+		}
+		if err := page.Wait(rod.Eval(`() => document.querySelector('div.filter-panel') !== null`)); err != nil {
+			return nil, browserStepError(ctx, s.page, "等待筛选面板", err)
+		}
 
 		for _, pf := range pending {
 			option, err := findFilterOption(page, pf)
 			if err != nil {
-				return nil, err
+				return nil, browserStepError(ctx, s.page, "查找筛选选项", err)
 			}
 
 			// 每点一项都等页面确认这一项已生效、结果加载完成，再点下一项：
 			// 站点点完先清空 feeds 再灌入新数据，连点会让下一次点击落在重排中的面板上。
 			if err := option.Click(proto.InputMouseButtonLeft, 1); err != nil {
-				return nil, fmt.Errorf("点击筛选选项「%s」失败: %w", pf.option, err)
+				return nil, browserStepError(ctx, s.page, "点击筛选选项「"+pf.option+"」", err)
 			}
 			if err := waitFilterApplied(page, pf.groupIdx, pf.optionIdx, filterResultTimeout); err != nil {
-				return nil, fmt.Errorf("筛选「%s」未生效: %w", pf.option, err)
+				return nil, browserStepError(ctx, s.page, "等待筛选「"+pf.option+"」生效", err)
 			}
 		}
 	}
 
-	result := page.MustEval(readFeedsJS).String()
+	value, err := page.Eval(readFeedsJS)
+	if err != nil {
+		return nil, browserStepError(ctx, s.page, "读取搜索结果", err)
+	}
+	result := value.Value.String()
 
 	if result == "" {
 		return nil, errors.ErrNoFeeds
@@ -168,6 +178,18 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 
 	return feeds, nil
 }
+
+// 等当前关键词的数据就绪。图片等资源可以继续加载。
+const searchReadyJS = `(keyword) => {
+  const url = new URL(location.href);
+  if (url.pathname.replace(/\/$/, '') !== '/search_result' || url.searchParams.get('keyword') !== keyword) return false;
+  const search = window.__INITIAL_STATE__?.search;
+  const feeds = search?.feeds?.value !== undefined ? search.feeds.value : search?.feeds?._value;
+  if (!Array.isArray(feeds)) return false;
+  const state = search?.state?.value ?? search?.state?._value ?? search?.state;
+  if (typeof state === 'string') return state === 'success';
+  return feeds.length > 0 || document.readyState === 'complete';
+}`
 
 // filterResultTimeout 点完筛选项后等结果换一批的上限。
 const filterResultTimeout = 15 * time.Second
