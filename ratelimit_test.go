@@ -275,13 +275,16 @@ func TestReadGateCancelRacingHandoffKeepsTheQueueMoving(t *testing.T) {
 	limits.HourlyMax = 1000
 	g, _ := newTestGate(t, limits, 0)
 
+	succeeded := 1 // 下面每轮的 A 和 C 都必成功；B 成不成功都行，但成功的才该占名额
 	for i := 0; i < 200; i++ {
 		finishA := mustBegin(t, g)
 		ctxB, cancelB := context.WithCancel(context.Background())
 		doneB := make(chan struct{})
+		var bOK atomic.Bool
 		go func() {
 			defer close(doneB)
 			if finish, err := g.Begin(ctxB); err == nil {
+				bOK.Store(true)
 				finish()
 			}
 		}()
@@ -294,6 +297,10 @@ func TestReadGateCancelRacingHandoffKeepsTheQueueMoving(t *testing.T) {
 		go func() { defer wg.Done(); cancelB() }()
 		wg.Wait()
 		<-doneB
+		succeeded++ // A
+		if bOK.Load() {
+			succeeded++
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		finish, err := g.Begin(ctx)
@@ -301,8 +308,48 @@ func TestReadGateCancelRacingHandoffKeepsTheQueueMoving(t *testing.T) {
 		if err != nil {
 			t.Fatalf("第 %d 轮：棒丢了，后面的调用拿不到: %v", i, err)
 		}
+		succeeded++ // C
 		finish()
 	}
+
+	g.mu.Lock()
+	slots := len(g.slots)
+	g.mu.Unlock()
+	if slots != succeeded-1 {
+		t.Fatalf("记下 %d 个名额，成功的读取有 %d 次：取消的调用占了名额", slots, succeeded-1)
+	}
+}
+
+// 调用方已经取消时，Begin 不能记名额：即使棒是空的、或者睡醒的同时 ctx 被取消。
+func TestReadGateCanceledCallerDoesNotTakeASlot(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), time.Minute)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := g.Begin(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("棒空着、ctx 已取消：err = %v，want context.Canceled", err)
+	}
+
+	// 睡醒的同时 ctx 被取消（睡眠函数正常返回，但 ctx 已经取消）。
+	mustBegin(t, g)()
+	ctx, cancelRace := context.WithCancel(context.Background())
+	g.sleep = func(_ context.Context, d time.Duration) error {
+		cancelRace()
+		clock.Advance(d)
+		return nil
+	}
+	if _, err := g.Begin(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("睡醒时 ctx 已取消：err = %v，want context.Canceled", err)
+	}
+
+	g.mu.Lock()
+	slots, waiting := len(g.slots), g.waiting
+	g.mu.Unlock()
+	if slots != 1 || waiting != 0 {
+		t.Fatalf("名额 = %d、排队计数 = %d，want 1（只有中间那次成功的读取）和 0", slots, waiting)
+	}
+	g.sleep = clock.Sleep
+	mustBegin(t, g)() // 棒没丢
 }
 
 // ---- 每小时上限 ----
@@ -490,10 +537,18 @@ func TestReadGateRejectsQueuedReadsAfterLimited(t *testing.T) {
 	}()
 	waitFor(t, "B 进入队列", func() bool { return queueLen(g) == 1 })
 
-	g.Limited(461) // A 读到 461
+	g.Limited(461) // A 读到 461，A 还在读：排队的 B 不用等 A 结束，立即拿到原因
+	select {
+	case err := <-doneB:
+		asLimitError(t, err, ReadLimitPaused)
+	case <-time.After(5 * time.Second):
+		t.Fatal("暂停后排队的调用没有立即返回，还在等棒")
+	}
+	if n := queueLen(g); n != 0 {
+		t.Fatalf("暂停后队列还剩 %d 个", n)
+	}
 	finishA()
 
-	asLimitError(t, <-doneB, ReadLimitPaused)
 	g.mu.Lock()
 	started := len(g.slots)
 	g.mu.Unlock()
@@ -520,9 +575,9 @@ func TestReadGateResumesAfterPause(t *testing.T) {
 // ---- 配置 ----
 
 func TestReadLimitsFromEnvDefaults(t *testing.T) {
-	got, err := ReadLimitsFromEnv(func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
+	got, errs := ReadLimitsFromEnv(func(string) string { return "" })
+	if len(errs) != 0 {
+		t.Fatal(errs)
 	}
 	want := ReadLimits{GapMin: 60 * time.Second, GapMax: 120 * time.Second, HourlyMax: 20, Pause: 30 * time.Minute}
 	if got != want {
@@ -537,9 +592,9 @@ func TestReadLimitsFromEnvOverrides(t *testing.T) {
 		"XHS_READ_HOURLY_MAX":  "7",
 		"XHS_RATE_LIMIT_PAUSE": "1h",
 	}
-	got, err := ReadLimitsFromEnv(func(k string) string { return env[k] })
-	if err != nil {
-		t.Fatal(err)
+	got, errs := ReadLimitsFromEnv(func(k string) string { return env[k] })
+	if len(errs) != 0 {
+		t.Fatal(errs)
 	}
 	want := ReadLimits{GapMin: 5 * time.Second, GapMax: 10 * time.Second, HourlyMax: 7, Pause: time.Hour}
 	if got != want {
@@ -547,24 +602,43 @@ func TestReadLimitsFromEnvOverrides(t *testing.T) {
 	}
 }
 
-func TestReadLimitsFromEnvRejectsInvalid(t *testing.T) {
+// 写错的那一项改用它自己的默认值，其他写对的项保持原值：一项写错不能把别的项也放宽。
+func TestReadLimitsFromEnvFallsBackPerVariable(t *testing.T) {
+	def := DefaultReadLimits()
 	cases := []struct {
 		name string
 		env  map[string]string
-		want string // 错误里要点名的变量
+		want ReadLimits
+		bad  string // 错误里要点名的变量
 	}{
-		{"时长没写单位", map[string]string{"XHS_READ_GAP_MIN": "60"}, "XHS_READ_GAP_MIN"},
-		{"间隔为负", map[string]string{"XHS_READ_GAP_MIN": "-1s"}, "XHS_READ_GAP_MIN"},
-		{"上限小于下限", map[string]string{"XHS_READ_GAP_MIN": "90s", "XHS_READ_GAP_MAX": "30s"}, "XHS_READ_GAP_MAX"},
-		{"每小时次数不是数字", map[string]string{"XHS_READ_HOURLY_MAX": "many"}, "XHS_READ_HOURLY_MAX"},
-		{"每小时次数为 0", map[string]string{"XHS_READ_HOURLY_MAX": "0"}, "XHS_READ_HOURLY_MAX"},
-		{"暂停为 0", map[string]string{"XHS_RATE_LIMIT_PAUSE": "0s"}, "XHS_RATE_LIMIT_PAUSE"},
+		{"暂停写错，每小时上限保持 1",
+			map[string]string{"XHS_READ_HOURLY_MAX": "1", "XHS_RATE_LIMIT_PAUSE": "abc"},
+			ReadLimits{GapMin: def.GapMin, GapMax: def.GapMax, HourlyMax: 1, Pause: def.Pause}, "XHS_RATE_LIMIT_PAUSE"},
+		{"间隔没写单位，其他项保持",
+			map[string]string{"XHS_READ_GAP_MIN": "60", "XHS_RATE_LIMIT_PAUSE": "1h"},
+			ReadLimits{GapMin: def.GapMin, GapMax: def.GapMax, HourlyMax: def.HourlyMax, Pause: time.Hour}, "XHS_READ_GAP_MIN"},
+		{"间隔为负",
+			map[string]string{"XHS_READ_GAP_MIN": "-1s", "XHS_READ_HOURLY_MAX": "5"},
+			ReadLimits{GapMin: def.GapMin, GapMax: def.GapMax, HourlyMax: 5, Pause: def.Pause}, "XHS_READ_GAP_MIN"},
+		{"每小时次数不是数字",
+			map[string]string{"XHS_READ_HOURLY_MAX": "many", "XHS_READ_GAP_MAX": "3m"},
+			ReadLimits{GapMin: def.GapMin, GapMax: 3 * time.Minute, HourlyMax: def.HourlyMax, Pause: def.Pause}, "XHS_READ_HOURLY_MAX"},
+		{"每小时次数为 0",
+			map[string]string{"XHS_READ_HOURLY_MAX": "0"}, def, "XHS_READ_HOURLY_MAX"},
+		{"暂停为 0",
+			map[string]string{"XHS_RATE_LIMIT_PAUSE": "0s"}, def, "XHS_RATE_LIMIT_PAUSE"},
+		{"上限小于下限：两项都回默认",
+			map[string]string{"XHS_READ_GAP_MIN": "90s", "XHS_READ_GAP_MAX": "30s", "XHS_READ_HOURLY_MAX": "3"},
+			ReadLimits{GapMin: def.GapMin, GapMax: def.GapMax, HourlyMax: 3, Pause: def.Pause}, "XHS_READ_GAP_MAX"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := ReadLimitsFromEnv(func(k string) string { return c.env[k] })
-			if err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Fatalf("err = %v，want 点名 %s", err, c.want)
+			got, errs := ReadLimitsFromEnv(func(k string) string { return c.env[k] })
+			if got != c.want {
+				t.Fatalf("限额 = %+v，want %+v", got, c.want)
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), c.bad) {
+				t.Fatalf("errs = %v，want 一条点名 %s 的错误", errs, c.bad)
 			}
 		})
 	}

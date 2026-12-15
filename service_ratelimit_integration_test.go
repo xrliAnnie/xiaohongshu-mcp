@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-rod/rod/lib/proto"
 )
 
 // 站点回 461：真浏览器收到后，这次读取要尽快结束并返回限流原因，后面的读取不再发请求。
@@ -126,4 +128,56 @@ func TestServiceEveryReadSurfaces461(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stop 之前 Chrome 已经发出、但回调还没处理的 461 事件，stop 返回前必须处理完（评审 R1-3）。
+// 做法：第一个回调很慢，第二个 461 事件在管线里排队；另挂一个不被拖住的订阅，确认 Chrome 已把
+// 两个响应都发出来之后才调 stop。
+func TestWatchPlatformLimitProcessesPendingEventsBeforeItStops(t *testing.T) {
+	var served atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<!doctype html><html><body>fixture</body></html>"))
+			return
+		}
+		if r.URL.Path == "/favicon.ico" { // 浏览器自己会要，不能算进 461
+			w.WriteHeader(404)
+			return
+		}
+		served.Add(1)
+		w.WriteHeader(461)
+	}))
+	t.Cleanup(server.Close)
+	configureBrowserTestEnvironment(t, server.URL)
+
+	b := newBrowser()
+	defer b.Close()
+	page := b.NewPage()
+	defer page.Close()
+	page.MustNavigate(server.URL).MustWaitLoad()
+
+	var emitted atomic.Int32
+	go page.EachEvent(func(e *proto.NetworkResponseReceived) {
+		if e.Response != nil && e.Response.Status == 461 {
+			emitted.Add(1)
+		}
+	})()
+
+	var calls atomic.Int32
+	w := watchPlatformLimit(context.Background(), page, func(status int) {
+		if calls.Add(1) == 1 {
+			time.Sleep(500 * time.Millisecond) // 慢消费者：后面的事件在管线里排队
+		}
+	})
+
+	page.MustEval(`() => { fetch('/a'); fetch('/b'); }`)
+	waitFor(t, "站点回了两个 461", func() bool { return served.Load() == 2 })
+	waitFor(t, "Chrome 发出两个 461 响应事件", func() bool { return emitted.Load() == 2 })
+
+	w.stop()
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("stop 返回时回调只处理了 %d 个 461 事件，want 2（排队的事件被丢了）", got)
+	}
+	w.wait()
 }

@@ -648,8 +648,17 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 		once    sync.Once
 		limited atomic.Pointer[ReadLimitError]
 	)
-	// 在监听停止之后才执行，此时 limited 已定。
+	// 以下 defer 倒序执行：冲刷并取消监听 → 关页面 → 关浏览器 → 等监听协程退出 → settleRead → 取消超时 → 交棒。
+	// 等监听协程放在关浏览器之后（浏览器卡住时关掉它才能让协程返回），放在 settleRead 之前（此时 limited 已定），
+	// 放在交棒之前（不会有迟到的 461 回调在后继读取通过暂停检查之后才生效）。
 	defer func() { err = settleRead(limited.Load(), recover(), err) }()
+
+	var watch *platformWatch
+	defer func() {
+		if watch != nil {
+			watch.wait()
+		}
+	}()
 
 	b := newBrowser()
 	defer b.Close()
@@ -657,14 +666,13 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 	page := b.NewPage()
 	defer page.Close()
 
-	// 先于关页面执行：监听协程退出后才交棒，不会有迟到的 461 回调在后继读取通过暂停检查之后才生效。
-	stopWatch := watchPlatformLimit(ctx, page, func(status int) {
+	watch = watchPlatformLimit(ctx, page, func(status int) {
 		once.Do(func() {
 			limited.Store(s.reads.Limited(status))
 			cancel()
 		})
 	})
-	defer stopWatch()
+	defer watch.stop()
 
 	return fn(ctx, page)
 }
