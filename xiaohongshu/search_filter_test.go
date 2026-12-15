@@ -391,3 +391,59 @@ window.__INITIAL_STATE__ = {search};
 		})
 	}
 }
+
+func TestCollectionSortWithPublishTime(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		failedStep string
+		wantClicks string
+	}{
+		{name: "restrict the date before sorting", mode: "sort-first-stalls", wantClicks: "2,0"},
+		{name: "reject results when sorting resets the date", mode: "sort-resets-date", failedStep: "最多收藏", wantClicks: "2,0"},
+		{name: "diagnose the failed date before trying to sort", mode: "date-stalls", failedStep: "一天内", wantClicks: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := navigationFixturePage(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				fmt.Fprintf(w, `<!doctype html><div class="filter">筛选</div>
+<div class="filter-panel">
+<div class="filters"><span>排序依据</span><div class="tags" onclick="pick(0, 4)">最多收藏</div></div>
+<div class="filters"><span>发布时间</span><div class="tags" onclick="pick(2, 1)">一天内</div></div>
+</div>
+<script>
+const mode = %q;
+window.clicks = [];
+const active = [0, 0, 0];
+const search = {activeFilters: {value: active}, state: {value: 'success'}, feeds: {value: [{id: 'unfiltered'}]}};
+window.__INITIAL_STATE__ = {search};
+function pick(group, option) {
+  clicks.push(group);
+  if (group === 2 && (mode === 'date-stalls' || (mode === 'sort-first-stalls' && active[0] === 4))) {
+    search.state.value = 'loading';
+    return;
+  }
+  active[group] = option;
+  if (mode === 'sort-resets-date' && group === 0) active[2] = 0;
+  search.feeds.value = [{id: active[0] === 4 && active[2] === 1 ? 'both-filters' : 'one-filter'}];
+}
+</script>`, tc.mode)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			feeds, err := NewSearchAction(page).Search(ctx, "fixture", 1,
+				FilterOption{SortBy: "最多收藏", PublishTime: "一天内"})
+			if tc.failedStep != "" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.ErrorContains(t, err, "等待筛选「"+tc.failedStep+"」生效")
+				require.ErrorContains(t, err, "filter_probe=ok")
+				require.Empty(t, feeds)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, feeds, 1)
+				require.Equal(t, "both-filters", feeds[0].ID)
+			}
+			require.Equal(t, tc.wantClicks, page.MustEval(`() => clicks.join(',')`).String())
+		})
+	}
+}

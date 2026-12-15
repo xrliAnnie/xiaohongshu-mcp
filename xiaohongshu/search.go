@@ -63,6 +63,8 @@ type pendingFilter struct {
 	optionIdx int    // 选项在该组里的下标（与 allowed 顺序一致）
 }
 
+const collectionSortOption = "最多收藏"
+
 // collectFilters 把入参整理成待应用的筛选项，同一组以最后一个非空值为准，等于默认值的不点。
 //
 // 校验放在这里是为了在打开浏览器之前就挡掉写错的值：否则要等导航、悬停、
@@ -98,6 +100,19 @@ func collectFilters(filters []FilterOption) ([]pendingFilter, error) {
 	return pending, nil
 }
 
+// Apply the date and any other requested constraints before collection sorting.
+// Keep the original group and option indices, which describe the page store.
+func moveCollectionSortAfterDate(pending []pendingFilter) bool {
+	sortIndex := slices.IndexFunc(pending, func(pf pendingFilter) bool { return pf.option == collectionSortOption })
+	if sortIndex < 0 || !slices.ContainsFunc(pending, func(pf pendingFilter) bool { return pf.group == "发布时间" }) {
+		return false
+	}
+	sortFilter := pending[sortIndex]
+	copy(pending[sortIndex:], pending[sortIndex+1:])
+	pending[len(pending)-1] = sortFilter
+	return true
+}
+
 type SearchAction struct {
 	page *rod.Page
 }
@@ -114,6 +129,7 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 	if err != nil {
 		return nil, err
 	}
+	collectionWithDate := moveCollectionSortAfterDate(pending)
 
 	page := s.page.Context(ctx).Timeout(60 * time.Second)
 	defer page.CancelTimeout()
@@ -137,14 +153,15 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 			return nil, browserStepError(s.page, "等待筛选面板", err)
 		}
 
+		var confirmed [][2]int
 		for _, pf := range pending {
 			option, err := findFilterOption(page, pf)
 			if err != nil {
 				return nil, browserStepError(s.page, "查找筛选选项", err)
 			}
-			collectionSort := pf.option == "最多收藏"
+			diagnose := collectionWithDate || pf.option == collectionSortOption
 			var before filterStoreSnapshot
-			if collectionSort {
+			if diagnose {
 				probe := page.Timeout(filterProbeTimeout)
 				before, _ = readFilterStoreSnapshot(probe, pf.groupIdx)
 				probe.CancelTimeout()
@@ -155,14 +172,21 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 			if err := option.Click(proto.InputMouseButtonLeft, 1); err != nil {
 				return nil, browserStepError(s.page, "点击筛选选项「"+pf.option+"」", err)
 			}
-			if err := waitFilterApplied(page, pf.groupIdx, pf.optionIdx, filterResultTimeout); err != nil {
+			if err := waitFilterApplied(page, pf.groupIdx, pf.optionIdx, filterResultTimeout, confirmed...); err != nil {
 				step := "等待筛选「" + pf.option + "」生效"
-				if !collectionSort {
+				if !diagnose {
 					return nil, browserStepError(s.page, step, err)
 				}
-				diagnostics := collectionSortDiagnostics(s.page, pf, before)
-				logrus.WithField("filter_diagnostics", diagnostics).Warn("Rednote 收藏排序等待未完成")
+				diagnostics := filterSelectionDiagnostics(s.page, pf, before)
+				logrus.WithFields(logrus.Fields{
+					"filter_group":       pf.group,
+					"filter_option":      pf.option,
+					"filter_diagnostics": diagnostics,
+				}).Warn("Rednote 收藏排序相关筛选等待未完成")
 				return nil, fmt.Errorf("%w (%s)", browserStepError(s.page, step, err), diagnostics)
+			}
+			if collectionWithDate {
+				confirmed = append(confirmed, [2]int{pf.groupIdx, pf.optionIdx})
 			}
 		}
 	}
@@ -251,11 +275,12 @@ const filterStoreJS = `
 	const state = u(s?.state);
 `
 
-const filterAppliedJS = `(group, option) => {` + filterStoreJS + `
-	return Array.isArray(active) && active[group] === option && state === "success";
+const filterAppliedJS = `(group, option, confirmed) => {` + filterStoreJS + `
+	return Array.isArray(active) && active[group] === option && state === "success" &&
+		(confirmed ?? []).every(([group, option]) => active[group] === option);
 }`
 
-// waitFilterApplied 等页面确认「这一组选中了这一项，且这次请求已完成」。
+// waitFilterApplied 等页面确认本项和需要保留的已选项仍生效、这次请求已完成。
 //
 // 点完筛选项之后不能立刻读结果：feeds 先被清空再灌入，读早了拿到空或筛选前那一批。
 // 这里不靠「结果 id 变没变」去猜：条件含具体的组和选项下标，所以上一项的结果晚到、
@@ -263,11 +288,12 @@ const filterAppliedJS = `(group, option) => {` + filterStoreJS + `
 //
 // 等待用 page.Timeout 派生出带上限的 page：上限同时约束单次 Eval，且仍是调用方 ctx 的子 ctx，
 // 调用方取消时立刻返回。页面里读不到这些状态字段时同样超时报错，不会当成成功。
-func waitFilterApplied(page *rod.Page, group, option int, timeout time.Duration) error {
+func waitFilterApplied(page *rod.Page, group, option int, timeout time.Duration, confirmed ...[2]int) error {
 	wp := page.Timeout(timeout)
+	defer wp.CancelTimeout()
 	var readErr error
 	for {
-		res, err := wp.Eval(filterAppliedJS, group, option)
+		res, err := wp.Eval(filterAppliedJS, group, option, confirmed)
 		if err == nil && res.Value.Bool() {
 			return nil
 		}
