@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -352,6 +353,86 @@ func TestReadGateCanceledCallerDoesNotTakeASlot(t *testing.T) {
 	mustBegin(t, g)() // 棒没丢
 }
 
+// 记名额和「调用方还在不在」的检查在同一个临界区里：等锁的时候被取消，不能再被记上名额。
+func TestReadGateRecordSlotChecksContextUnderTheLock(t *testing.T) {
+	g, _ := newTestGate(t, DefaultReadLimits(), 0)
+	g.mu.Lock() // 测试占着锁，recordSlot 只能在锁外等
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		_, err := g.recordSlot(ctx)
+		result <- err
+	}()
+	<-started
+	for i := 0; i < 2000; i++ { // 让上面的协程跑到抢锁那一步
+		runtime.Gosched()
+	}
+	cancel() // 它已经在等锁了，这时取消
+	g.mu.Unlock()
+
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("等锁时被取消：err = %v，want context.Canceled", err)
+	}
+	g.mu.Lock()
+	slots := len(g.slots)
+	g.mu.Unlock()
+	if slots != 0 {
+		t.Fatalf("取消的调用占了 %d 个名额", slots)
+	}
+}
+
+// 排队的调用被暂停叫醒的同时自己也取消：它本来就没有棒，不能再往后传（否则棒被传两次，
+// 两个读取同时放出去）。
+func TestReadGateWokenByPauseAndCanceledDoesNotPassTheBaton(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 1000
+	for i := 0; i < 200; i++ {
+		g, clock := newTestGate(t, limits, 0)
+		finishA := mustBegin(t, g) // A 在读，一直持棒
+
+		ctxB, cancelB := context.WithCancel(context.Background())
+		doneB := make(chan error, 1)
+		go func() {
+			_, err := g.Begin(ctxB)
+			doneB <- err
+		}()
+		waitFor(t, "B 进入队列", func() bool { return queueLen(g) == 1 })
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); g.Limited(461) }()
+		go func() { defer wg.Done(); cancelB() }()
+		wg.Wait()
+		if err := <-doneB; err == nil {
+			t.Fatalf("第 %d 轮：B 被暂停叫醒又取消，却成功拿到了读取", i)
+		}
+
+		// 暂停过去后，新来的 C 必须排在还没结束的 A 后面，而不是被错误传出的棒直接放行。
+		clock.Advance(31 * time.Minute)
+		doneC := make(chan error, 1)
+		go func() {
+			finish, err := g.Begin(context.Background())
+			if err == nil {
+				finish()
+			}
+			doneC <- err
+		}()
+		waitFor(t, "C 排在 A 后面", func() bool { return queueLen(g) == 1 })
+		select {
+		case err := <-doneC:
+			t.Fatalf("第 %d 轮：A 还没结束，C 已经放行（err=%v）：棒被多传了一次", i, err)
+		default:
+		}
+		finishA()
+		if err := <-doneC; err != nil {
+			t.Fatalf("第 %d 轮：A 结束后 C 应能读取: %v", i, err)
+		}
+	}
+}
+
 // ---- 每小时上限 ----
 
 // 跑满 n 次读取，每次读取耗时 readTime，返回各次开始时刻。
@@ -387,7 +468,7 @@ func TestReadGateRejectsOverHourlyMax(t *testing.T) {
 	}
 	minutes := int((wantRetry.Sub(clock.Now()) + time.Minute - 1) / time.Minute)
 	for _, want := range []string{
-		"限速", "20 次", fmt.Sprintf("%d 分钟后再试", minutes), wantRetry.Format("15:04 MST"),
+		"限速", "20 次", fmt.Sprintf("预计 %d 分钟后再试", minutes), wantRetry.Format("15:04 MST"),
 	} {
 		if !strings.Contains(le.Error(), want) {
 			t.Fatalf("错误信息缺少 %q: %s", want, le.Error())
@@ -627,7 +708,13 @@ func TestReadLimitsFromEnvFallsBackPerVariable(t *testing.T) {
 			map[string]string{"XHS_READ_HOURLY_MAX": "0"}, def, "XHS_READ_HOURLY_MAX"},
 		{"暂停为 0",
 			map[string]string{"XHS_RATE_LIMIT_PAUSE": "0s"}, def, "XHS_RATE_LIMIT_PAUSE"},
-		{"上限小于下限：两项都回默认",
+		{"下限写对、上限写错：保留写对的下限",
+			map[string]string{"XHS_READ_GAP_MIN": "3m", "XHS_READ_GAP_MAX": "soon"},
+			ReadLimits{GapMin: 3 * time.Minute, GapMax: 3 * time.Minute, HourlyMax: def.HourlyMax, Pause: def.Pause}, "XHS_READ_GAP_MAX"},
+		{"上限写对、下限写错：保留写对的上限",
+			map[string]string{"XHS_READ_GAP_MIN": "soon", "XHS_READ_GAP_MAX": "30s"},
+			ReadLimits{GapMin: 30 * time.Second, GapMax: 30 * time.Second, HourlyMax: def.HourlyMax, Pause: def.Pause}, "XHS_READ_GAP_MIN"},
+		{"上限小于下限（两项都写对）：两项都回默认",
 			map[string]string{"XHS_READ_GAP_MIN": "90s", "XHS_READ_GAP_MAX": "30s", "XHS_READ_HOURLY_MAX": "3"},
 			ReadLimits{GapMin: def.GapMin, GapMax: def.GapMax, HourlyMax: 3, Pause: def.Pause}, "XHS_READ_GAP_MAX"},
 	}
@@ -637,8 +724,9 @@ func TestReadLimitsFromEnvFallsBackPerVariable(t *testing.T) {
 			if got != c.want {
 				t.Fatalf("限额 = %+v，want %+v", got, c.want)
 			}
-			if len(errs) != 1 || !strings.Contains(errs[0].Error(), c.bad) {
-				t.Fatalf("errs = %v，want 一条点名 %s 的错误", errs, c.bad)
+			// 第一条点名写错的变量；上下限因此矛盾时，后面再跟一条说明保留了哪一项。
+			if len(errs) == 0 || len(errs) > 2 || !strings.Contains(errs[0].Error(), c.bad) {
+				t.Fatalf("errs = %v，want 第一条点名 %s", errs, c.bad)
 			}
 		})
 	}

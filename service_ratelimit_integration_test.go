@@ -164,8 +164,10 @@ func TestWatchPlatformLimitProcessesPendingEventsBeforeItStops(t *testing.T) {
 		}
 	})()
 
+	// 读取的 ctx（超时或调用方取消）在 stop 之前就结束了：监听不能因此丢掉队列里的事件。
+	readCtx, cancelRead := context.WithCancel(context.Background())
 	var calls atomic.Int32
-	w := watchPlatformLimit(context.Background(), page, func(status int) {
+	w := watchPlatformLimit(readCtx, page, func(status int) {
 		if calls.Add(1) == 1 {
 			time.Sleep(500 * time.Millisecond) // 慢消费者：后面的事件在管线里排队
 		}
@@ -175,6 +177,7 @@ func TestWatchPlatformLimitProcessesPendingEventsBeforeItStops(t *testing.T) {
 	waitFor(t, "站点回了两个 461", func() bool { return served.Load() == 2 })
 	waitFor(t, "Chrome 发出两个 461 响应事件", func() bool { return emitted.Load() == 2 })
 
+	cancelRead()
 	w.stop()
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("stop 返回时回调只处理了 %d 个 461 事件，want 2（排队的事件被丢了）", got)

@@ -70,11 +70,24 @@ func ReadLimitsFromEnv(getenv func(string) string) (ReadLimits, []error) {
 	}
 	nonNegative := func(d time.Duration) bool { return d >= 0 }
 
+	errsBefore := len(errs)
 	l.GapMin = duration("XHS_READ_GAP_MIN", l.GapMin, nonNegative, "不能为负")
+	minBad := len(errs) > errsBefore
+	errsBefore = len(errs)
 	l.GapMax = duration("XHS_READ_GAP_MAX", l.GapMax, nonNegative, "不能为负")
+	maxBad := len(errs) > errsBefore
 	if l.GapMax < l.GapMin {
-		errs = append(errs, fmt.Errorf("XHS_READ_GAP_MAX=%s 不能小于 XHS_READ_GAP_MIN=%s，两项都改用默认值", l.GapMax, l.GapMin))
-		l.GapMin, l.GapMax = DefaultReadLimits().GapMin, DefaultReadLimits().GapMax
+		switch {
+		case maxBad: // 上限是默认值顶替的：保留写对的下限，上限跟上来
+			errs = append(errs, fmt.Errorf("XHS_READ_GAP_MIN=%s 大于默认的 XHS_READ_GAP_MAX，上限改为与下限相同", l.GapMin))
+			l.GapMax = l.GapMin
+		case minBad: // 下限是默认值顶替的：保留写对的上限，下限降到它
+			errs = append(errs, fmt.Errorf("XHS_READ_GAP_MAX=%s 小于默认的 XHS_READ_GAP_MIN，下限改为与上限相同", l.GapMax))
+			l.GapMin = l.GapMax
+		default: // 两项都写对却互相矛盾：不知道该信哪个，都回默认
+			errs = append(errs, fmt.Errorf("XHS_READ_GAP_MAX=%s 不能小于 XHS_READ_GAP_MIN=%s，两项都改用默认值", l.GapMax, l.GapMin))
+			l.GapMin, l.GapMax = DefaultReadLimits().GapMin, DefaultReadLimits().GapMax
+		}
 	}
 	if v := getenv("XHS_READ_HOURLY_MAX"); v != "" {
 		if n, err := strconv.Atoi(v); err != nil {
@@ -116,7 +129,7 @@ func (e *ReadLimitError) Error() string {
 		return fmt.Sprintf("小红书限流 %d，已暂停到 %s（%d 分钟后再试）。暂停期间不向小红书发读取请求，也不会自动重试。retry_at=%s",
 			e.Status, at, minutes, e.RetryAt.Format(time.RFC3339))
 	}
-	return fmt.Sprintf("限速：滚动 1 小时内最多 %d 次读取，已用完；%d 分钟后再试（%s 起可读）。retry_at=%s",
+	return fmt.Sprintf("限速：滚动 1 小时内最多 %d 次读取，已用完；预计 %d 分钟后再试（约 %s 起可读）。retry_at=%s",
 		e.Max, minutes, at, e.RetryAt.Format(time.RFC3339))
 }
 
@@ -225,18 +238,26 @@ func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
 	}
 
 	// 交棒或睡醒的同时调用方可能已经取消：不记名额，也不去开浏览器。
-	if err := ctx.Err(); err != nil {
-		g.leaveWaiting()
+	slot, err := g.recordSlot(ctx)
+	if err != nil {
 		g.releaseTurn()
 		return nil, err
 	}
-
-	slot := &readSlot{}
-	g.mu.Lock()
-	g.waiting--
-	g.slots = append(g.slots, slot)
-	g.mu.Unlock()
 	return func() { g.finish(slot) }, nil
+}
+
+// recordSlot 在临界区里先确认调用方还在、再记名额：检查和记录之间不隔着抢锁，
+// 等锁时被取消的调用不会被记上。取消发生在记完名额之后，读取已经放行，名额照算。
+func (g *ReadGate) recordSlot(ctx context.Context) (*readSlot, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.waiting--
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	slot := &readSlot{}
+	g.slots = append(g.slots, slot)
+	return slot, nil
 }
 
 // Limited 记下小红书回了 461/429：暂停所有读取，返回写明原因和恢复时刻的错误。
