@@ -338,3 +338,55 @@ func TestWaitFilterApplied(t *testing.T) {
 		require.Less(t, time.Since(start), 5*time.Second)
 	})
 }
+
+func TestCollectionSortTimeoutDescribesSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		click  string
+		fields []string
+	}{
+		{
+			name:   "click leaves the selection unchanged",
+			fields: []string{"filter_selection=other", "filter_selection_changed=no", "filter_option_marker=inactive", "filter_result_state=success"},
+		},
+		{
+			name:   "visible selection uses a different slot",
+			click:  `search.activeFilters.value[0] = 3; this.classList.add('active');`,
+			fields: []string{"filter_selection=other", "filter_selection_changed=yes", "filter_option_marker=active", "filter_result_state=success"},
+		},
+		{
+			name:   "selected but still loading",
+			click:  `search.activeFilters.value[0] = 4; this.classList.add('active'); search.state.value = 'loading';`,
+			fields: []string{"filter_selection=expected", "filter_selection_changed=yes", "filter_option_marker=active", "filter_result_state=loading"},
+		},
+		{
+			name:   "unexpected page state is represented by an enum",
+			click:  `delete search.activeFilters; search.state.value = 'private-state-fixture';`,
+			fields: []string{"filter_selection=unknown", "filter_selection_changed=unknown", "filter_option_marker=inactive", "filter_result_state=unknown"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := navigationFixturePage(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				fmt.Fprintf(w, `<!doctype html><div class="filter">筛选</div>
+<div class="filter-panel"><div class="filters"><span>排序依据</span>
+<div class="tags" onclick="%s">最多收藏</div></div></div>
+<script>
+const search = {activeFilters: {value: [0]}, state: {value: 'success'}, feeds: {value: [{id: 'private-note-fixture'}]}};
+window.__INITIAL_STATE__ = {search};
+</script>`, tc.click)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, err := NewSearchAction(page).Search(ctx, "private-keyword-fixture", 1, FilterOption{SortBy: "最多收藏"})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "等待筛选「最多收藏」生效")
+			for _, field := range tc.fields {
+				require.ErrorContains(t, err, field)
+			}
+			for _, private := range []string{"private-keyword-fixture", "private-note-fixture", "private-state-fixture"} {
+				require.NotContains(t, err.Error(), private)
+			}
+		})
+	}
+}

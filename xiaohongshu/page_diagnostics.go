@@ -10,6 +10,60 @@ import (
 	"github.com/go-rod/rod"
 )
 
+const filterProbeTimeout = 500 * time.Millisecond
+
+type filterStoreSnapshot struct {
+	Slot  *int
+	State string
+}
+
+const filterStoreSnapshotJS = `(group) => {` + filterStoreJS + `
+  const slot = Array.isArray(active) && Number.isSafeInteger(active[group]) ? active[group] : null;
+  return {slot, state: ['loading', 'success', 'error'].includes(state) ? state : 'unknown'};
+}`
+
+func readFilterStoreSnapshot(page *rod.Page, group int) filterStoreSnapshot {
+	value, err := page.Eval(filterStoreSnapshotJS, group)
+	var snapshot filterStoreSnapshot
+	if err != nil || value.Value.Unmarshal(&snapshot) != nil {
+		return filterStoreSnapshot{State: "unknown"}
+	}
+	return snapshot
+}
+
+func collectionSortDiagnostics(page *rod.Page, pf pendingFilter, before filterStoreSnapshot) string {
+	after := readFilterStoreSnapshot(page, pf.groupIdx)
+	selection := "unknown"
+	changed := "unknown"
+	if after.Slot != nil {
+		selection = "other"
+		if *after.Slot == pf.optionIdx {
+			selection = "expected"
+		}
+		if before.Slot != nil {
+			changed = "no"
+			if *before.Slot != *after.Slot {
+				changed = "yes"
+			}
+		}
+	}
+
+	// 失败后按标签重新读取节点，旧节点可能已从 DOM 脱离。
+	marker := "unknown"
+	if option, err := findFilterOption(page, pf); err == nil {
+		if value, err := option.Eval(`() => this.isConnected ? this.classList.contains('active') : null`); err == nil {
+			switch value.Value.Val() {
+			case true:
+				marker = "active"
+			case false:
+				marker = "inactive"
+			}
+		}
+	}
+	return fmt.Sprintf("filter_selection=%s filter_selection_changed=%s filter_option_marker=%s filter_result_state=%s",
+		selection, changed, marker, after.State)
+}
+
 type pageSnapshot struct {
 	Host         string
 	Path         string
