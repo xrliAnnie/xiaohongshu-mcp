@@ -119,59 +119,57 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 	defer page.CancelTimeout()
 
 	if err := page.Navigate(makeSearchURL(keyword)); err != nil {
-		return nil, browserStepError(ctx, s.page, "打开搜索页", err)
+		return nil, browserStepError(s.page, "打开搜索页", err)
 	}
 	if err := page.Wait(rod.Eval(searchReadyJS, keyword)); err != nil {
-		return nil, browserStepError(ctx, s.page, "等待当前搜索结果", err)
+		return nil, browserStepError(s.page, "等待当前搜索结果", err)
 	}
 
 	if len(pending) > 0 {
 		filterButton, err := page.Element("div.filter")
 		if err != nil {
-			return nil, browserStepError(ctx, s.page, "等待筛选按钮", err)
+			return nil, browserStepError(s.page, "等待筛选按钮", err)
 		}
 		if err := filterButton.Hover(); err != nil {
-			return nil, browserStepError(ctx, s.page, "展开筛选面板", err)
+			return nil, browserStepError(s.page, "展开筛选面板", err)
 		}
 		if err := page.Wait(rod.Eval(`() => document.querySelector('div.filter-panel') !== null`)); err != nil {
-			return nil, browserStepError(ctx, s.page, "等待筛选面板", err)
+			return nil, browserStepError(s.page, "等待筛选面板", err)
 		}
 
 		for _, pf := range pending {
 			option, err := findFilterOption(page, pf)
 			if err != nil {
-				return nil, browserStepError(ctx, s.page, "查找筛选选项", err)
+				return nil, browserStepError(s.page, "查找筛选选项", err)
 			}
 			collectionSort := pf.option == "最多收藏"
 			var before filterStoreSnapshot
 			if collectionSort {
 				probe := page.Timeout(filterProbeTimeout)
-				before = readFilterStoreSnapshot(probe, pf.groupIdx)
+				before, _ = readFilterStoreSnapshot(probe, pf.groupIdx)
 				probe.CancelTimeout()
 			}
 
 			// 每点一项都等页面确认这一项已生效、结果加载完成，再点下一项：
 			// 站点点完先清空 feeds 再灌入新数据，连点会让下一次点击落在重排中的面板上。
 			if err := option.Click(proto.InputMouseButtonLeft, 1); err != nil {
-				return nil, browserStepError(ctx, s.page, "点击筛选选项「"+pf.option+"」", err)
+				return nil, browserStepError(s.page, "点击筛选选项「"+pf.option+"」", err)
 			}
 			if err := waitFilterApplied(page, pf.groupIdx, pf.optionIdx, filterResultTimeout); err != nil {
 				step := "等待筛选「" + pf.option + "」生效"
 				if !collectionSort {
-					return nil, browserStepError(ctx, s.page, step, err)
+					return nil, browserStepError(s.page, step, err)
 				}
-				probe := s.page.Context(context.WithoutCancel(ctx)).Timeout(filterProbeTimeout)
-				diagnostics := collectionSortDiagnostics(probe, pf, before)
-				probe.CancelTimeout()
+				diagnostics := collectionSortDiagnostics(s.page, pf, before)
 				logrus.WithField("filter_diagnostics", diagnostics).Warn("Rednote 收藏排序等待未完成")
-				return nil, fmt.Errorf("%w (%s)", browserStepError(ctx, s.page, step, err), diagnostics)
+				return nil, fmt.Errorf("%w (%s)", browserStepError(s.page, step, err), diagnostics)
 			}
 		}
 	}
 
 	value, err := page.Eval(readFeedsJS)
 	if err != nil {
-		return nil, browserStepError(ctx, s.page, "读取搜索结果", err)
+		return nil, browserStepError(s.page, "读取搜索结果", err)
 	}
 	result := value.Value.String()
 

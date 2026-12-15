@@ -381,6 +381,7 @@ window.__INITIAL_STATE__ = {search};
 			_, err := NewSearchAction(page).Search(ctx, "private-keyword-fixture", 1, FilterOption{SortBy: "最多收藏"})
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.ErrorContains(t, err, "等待筛选「最多收藏」生效")
+			require.ErrorContains(t, err, "filter_probe=ok")
 			for _, field := range tc.fields {
 				require.ErrorContains(t, err, field)
 			}
