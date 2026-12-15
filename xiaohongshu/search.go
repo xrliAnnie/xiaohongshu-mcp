@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
 	"github.com/xpzouying/xiaohongshu-mcp/errors"
 )
@@ -141,6 +142,13 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 			if err != nil {
 				return nil, browserStepError(ctx, s.page, "查找筛选选项", err)
 			}
+			collectionSort := pf.option == "最多收藏"
+			var before filterStoreSnapshot
+			if collectionSort {
+				probe := page.Timeout(filterProbeTimeout)
+				before = readFilterStoreSnapshot(probe, pf.groupIdx)
+				probe.CancelTimeout()
+			}
 
 			// 每点一项都等页面确认这一项已生效、结果加载完成，再点下一项：
 			// 站点点完先清空 feeds 再灌入新数据，连点会让下一次点击落在重排中的面板上。
@@ -148,7 +156,15 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 				return nil, browserStepError(ctx, s.page, "点击筛选选项「"+pf.option+"」", err)
 			}
 			if err := waitFilterApplied(page, pf.groupIdx, pf.optionIdx, filterResultTimeout); err != nil {
-				return nil, browserStepError(ctx, s.page, "等待筛选「"+pf.option+"」生效", err)
+				step := "等待筛选「" + pf.option + "」生效"
+				if !collectionSort {
+					return nil, browserStepError(ctx, s.page, step, err)
+				}
+				probe := s.page.Context(context.WithoutCancel(ctx)).Timeout(filterProbeTimeout)
+				diagnostics := collectionSortDiagnostics(probe, pf, before)
+				probe.CancelTimeout()
+				logrus.WithField("filter_diagnostics", diagnostics).Warn("Rednote 收藏排序等待未完成")
+				return nil, fmt.Errorf("%w (%s)", browserStepError(ctx, s.page, step, err), diagnostics)
 			}
 		}
 	}
@@ -226,16 +242,19 @@ func optionVisible(opt *rod.Element) (bool, error) {
 	return res.Value.Num() >= minOptionOpacity, nil
 }
 
-// filterAppliedJS 读页面自己记录的筛选状态（__INITIAL_STATE__.search）：
+// filterStoreJS 读页面自己记录的筛选状态（__INITIAL_STATE__.search）：
 // activeFilters[组] 是该组当前选中的选项下标，state 是 "loading" / "success"。
 // 实测点击的那一刻 activeFilters 更新、state 变 loading 且 feeds 清空，
 // 请求完成后 state 回到 success 并填入新结果。
-const filterAppliedJS = `(group, option) => {
+const filterStoreJS = `
 	const s = window.__INITIAL_STATE__?.search;
-	if (!s) return false;
 	const u = v => (v && typeof v === "object" && ("_value" in v || "value" in v)) ? (v.value !== undefined ? v.value : v._value) : v;
-	const active = u(s.activeFilters);
-	return Array.isArray(active) && active[group] === option && u(s.state) === "success";
+	const active = u(s?.activeFilters);
+	const state = u(s?.state);
+`
+
+const filterAppliedJS = `(group, option) => {` + filterStoreJS + `
+	return Array.isArray(active) && active[group] === option && state === "success";
 }`
 
 // waitFilterApplied 等页面确认「这一组选中了这一项，且这次请求已完成」。
