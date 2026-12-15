@@ -1,0 +1,518 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// 假时钟：Sleep 不真睡，只把时间往前拨，并记下每次睡了多久。
+type fakeClock struct {
+	mu     sync.Mutex
+	t      time.Time
+	sleeps []time.Duration
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{t: time.Date(2026, 12, 15, 13, 0, 0, 0, time.FixedZone("PST", -8*3600))}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sleeps = append(c.sleeps, d)
+	c.t = c.t.Add(d)
+	return nil
+}
+
+func (c *fakeClock) Sleeps() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.sleeps...)
+}
+
+// newTestGate 用默认限额造闸门；间隔固定为 gap，方便断言。
+func newTestGate(t *testing.T, limits ReadLimits, gap time.Duration) (*ReadGate, *fakeClock) {
+	t.Helper()
+	clock := newFakeClock()
+	g := NewReadGate(limits)
+	g.now = clock.Now
+	g.sleep = clock.Sleep
+	g.jitter = func() time.Duration { return gap }
+	return g, clock
+}
+
+func queueLen(g *ReadGate) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.queue)
+}
+
+// waitFor 轮询条件，最多 5 秒。
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("等待超时: %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func mustBegin(t *testing.T, g *ReadGate) func() {
+	t.Helper()
+	finish, err := g.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin 失败: %v", err)
+	}
+	return finish
+}
+
+func asLimitError(t *testing.T, err error, kind ReadLimitKind) *ReadLimitError {
+	t.Helper()
+	var le *ReadLimitError
+	if !errors.As(err, &le) {
+		t.Fatalf("错误类型 = %T (%v)，want *ReadLimitError", err, err)
+	}
+	if le.Kind != kind {
+		t.Fatalf("Kind = %q，want %q", le.Kind, kind)
+	}
+	return le
+}
+
+// ---- 间隔 ----
+
+func TestReadGateFirstReadStartsWithoutWaiting(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 75*time.Second)
+
+	mustBegin(t, g)()
+
+	if got := clock.Sleeps(); len(got) != 0 {
+		t.Fatalf("第一次读取不该等，实际睡了 %v", got)
+	}
+}
+
+func TestReadGateWaitsGapAfterPreviousRead(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 75*time.Second)
+
+	mustBegin(t, g)() // 读取瞬间完成
+	clock.Advance(10 * time.Second)
+	mustBegin(t, g)()
+
+	got := clock.Sleeps()
+	if len(got) != 1 || got[0] != 65*time.Second {
+		t.Fatalf("第二次应补足 75 秒间隔里剩下的 65 秒，实际 %v", got)
+	}
+}
+
+func TestReadGateGapStartsAtEndOfRead(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 75*time.Second)
+
+	finish := mustBegin(t, g)
+	clock.Advance(40 * time.Second) // 读取本身花了 40 秒
+	finish()
+	mustBegin(t, g)()
+
+	got := clock.Sleeps()
+	if len(got) != 1 || got[0] != 75*time.Second {
+		t.Fatalf("间隔应从读取结束算起，睡满 75 秒，实际 %v", got)
+	}
+}
+
+func TestReadGateNoWaitWhenGapAlreadyPassed(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 75*time.Second)
+
+	mustBegin(t, g)()
+	clock.Advance(10 * time.Minute)
+	mustBegin(t, g)()
+
+	if got := clock.Sleeps(); len(got) != 0 {
+		t.Fatalf("间隔早已过去，不该再等，实际睡了 %v", got)
+	}
+}
+
+func TestReadLimitsGapIsRandomInRange(t *testing.T) {
+	g := NewReadGate(DefaultReadLimits())
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 500; i++ {
+		d := g.jitter()
+		if d < 60*time.Second || d > 120*time.Second {
+			t.Fatalf("间隔 %v 超出 [60s, 120s]", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("500 次抽样只有 %d 个不同值，不是随机", len(seen))
+	}
+
+	for _, l := range []ReadLimits{
+		{GapMin: 0, GapMax: 0, HourlyMax: 1, Pause: time.Minute},
+		{GapMin: 5 * time.Second, GapMax: 5 * time.Second, HourlyMax: 1, Pause: time.Minute},
+	} {
+		if d := NewReadGate(l).jitter(); d != l.GapMin {
+			t.Fatalf("上下限相同时间隔 = %v，want %v", d, l.GapMin)
+		}
+	}
+}
+
+// ---- 排队 ----
+
+func TestReadGateIsFIFOAndSerial(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 100
+	g, _ := newTestGate(t, limits, 0)
+	ctx := context.Background()
+
+	first, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu         sync.Mutex
+		order      []int
+		running    atomic.Int32
+		maxRunning atomic.Int32
+		wg         sync.WaitGroup
+	)
+	for i := 1; i <= 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			finish, err := g.Begin(ctx)
+			if err != nil {
+				t.Errorf("第 %d 个 Begin 失败: %v", i, err)
+				return
+			}
+			n := running.Add(1)
+			for {
+				m := maxRunning.Load()
+				if n <= m || maxRunning.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			mu.Lock()
+			order = append(order, i)
+			mu.Unlock()
+			running.Add(-1)
+			finish()
+		}()
+		waitFor(t, fmt.Sprintf("第 %d 个调用进入队列", i), func() bool { return queueLen(g) == i })
+	}
+
+	first()
+	wg.Wait()
+
+	if fmt.Sprint(order) != "[1 2 3 4]" {
+		t.Fatalf("放行顺序 = %v，want [1 2 3 4]", order)
+	}
+	if maxRunning.Load() != 1 {
+		t.Fatalf("同时在读的最多 %d 个，want 1", maxRunning.Load())
+	}
+}
+
+func TestReadGateCancelWhileQueuedFreesTheSlot(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 2 // A 在读 + 一个排队位；B 取消后这个位置必须还回来
+	g, _ := newTestGate(t, limits, 0)
+
+	finishA := mustBegin(t, g)
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	errB := make(chan error, 1)
+	go func() {
+		_, err := g.Begin(ctxB)
+		errB <- err
+	}()
+	waitFor(t, "B 进入队列", func() bool { return queueLen(g) == 1 })
+
+	cancelB()
+	if err := <-errB; !errors.Is(err, context.Canceled) {
+		t.Fatalf("B 的错误 = %v，want context.Canceled", err)
+	}
+	if n := queueLen(g); n != 0 {
+		t.Fatalf("B 取消后队列还剩 %d 个", n)
+	}
+
+	doneC := make(chan error, 1)
+	go func() {
+		finish, err := g.Begin(context.Background())
+		if err == nil {
+			finish()
+		}
+		doneC <- err
+	}()
+	waitFor(t, "C 进入队列", func() bool { return queueLen(g) == 1 })
+	finishA()
+	if err := <-doneC; err != nil {
+		t.Fatalf("C 被拒绝: %v（B 取消后额度没还回来）", err)
+	}
+}
+
+func TestReadGateCancelRacingHandoffKeepsTheQueueMoving(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 1000
+	g, _ := newTestGate(t, limits, 0)
+
+	for i := 0; i < 200; i++ {
+		finishA := mustBegin(t, g)
+		ctxB, cancelB := context.WithCancel(context.Background())
+		doneB := make(chan struct{})
+		go func() {
+			defer close(doneB)
+			if finish, err := g.Begin(ctxB); err == nil {
+				finish()
+			}
+		}()
+		waitFor(t, "B 进入队列", func() bool { return queueLen(g) == 1 })
+
+		// 交棒和取消同时发生：不管谁先，棒都不能丢。
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); finishA() }()
+		go func() { defer wg.Done(); cancelB() }()
+		wg.Wait()
+		<-doneB
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		finish, err := g.Begin(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("第 %d 轮：棒丢了，后面的调用拿不到: %v", i, err)
+		}
+		finish()
+	}
+}
+
+// ---- 每小时上限 ----
+
+// 跑满 n 次读取，每次读取耗时 readTime，返回各次开始时刻。
+func runReads(t *testing.T, g *ReadGate, clock *fakeClock, n int, readTime time.Duration) []time.Time {
+	t.Helper()
+	var starts []time.Time
+	for i := 0; i < n; i++ {
+		finish := mustBegin(t, g)
+		starts = append(starts, clock.Now())
+		clock.Advance(readTime)
+		finish()
+	}
+	return starts
+}
+
+func TestReadGateRejectsOverHourlyMax(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 90*time.Second)
+
+	starts := runReads(t, g, clock, 20, 10*time.Second)
+	if clock.Now().Sub(starts[0]) >= time.Hour {
+		t.Fatalf("前提不成立：20 次读取没在一小时内完成")
+	}
+	sleepsBefore := len(clock.Sleeps())
+
+	_, err := g.Begin(context.Background())
+	le := asLimitError(t, err, ReadLimitHourly)
+	if got := len(clock.Sleeps()); got != sleepsBefore {
+		t.Fatalf("超限的调用不该等，却睡了 %d 次", got-sleepsBefore)
+	}
+	wantRetry := starts[0].Add(time.Hour)
+	if !le.RetryAt.Equal(wantRetry) {
+		t.Fatalf("RetryAt = %v，want 窗口内最早一次开始 + 1 小时 = %v", le.RetryAt, wantRetry)
+	}
+	minutes := int((wantRetry.Sub(clock.Now()) + time.Minute - 1) / time.Minute)
+	for _, want := range []string{
+		"限速", "20 次", fmt.Sprintf("%d 分钟后再试", minutes), wantRetry.Format("15:04 MST"),
+	} {
+		if !strings.Contains(le.Error(), want) {
+			t.Fatalf("错误信息缺少 %q: %s", want, le.Error())
+		}
+	}
+
+	// 到点后能读。
+	clock.Advance(wantRetry.Sub(clock.Now()))
+	mustBegin(t, g)()
+}
+
+func TestReadGateHourlyMaxCountsQueuedReads(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 2
+	g, _ := newTestGate(t, limits, 0)
+
+	finishA := mustBegin(t, g) // 已开始 1
+	doneB := make(chan error, 1)
+	go func() {
+		finish, err := g.Begin(context.Background())
+		if err == nil {
+			finish()
+		}
+		doneB <- err
+	}()
+	waitFor(t, "B 进入队列", func() bool { return queueLen(g) == 1 }) // 已开始 1 + 排队 1 = 2
+
+	// 带超时：万一没被拒绝会排到队尾，要报失败而不是挂住。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := g.Begin(ctx)
+	asLimitError(t, err, ReadLimitHourly)
+
+	finishA()
+	if err := <-doneB; err != nil {
+		t.Fatalf("B 被拒绝: %v", err)
+	}
+}
+
+func TestReadGateHourlyWindowSlides(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 2
+	g, clock := newTestGate(t, limits, time.Minute)
+
+	starts := runReads(t, g, clock, 2, 0)
+	_, err := g.Begin(context.Background())
+	le := asLimitError(t, err, ReadLimitHourly)
+	if !le.RetryAt.Equal(starts[0].Add(time.Hour)) {
+		t.Fatalf("RetryAt = %v，want %v", le.RetryAt, starts[0].Add(time.Hour))
+	}
+
+	// 第一次读取滑出窗口，只腾出一个位置。
+	clock.Advance(le.RetryAt.Sub(clock.Now()))
+	mustBegin(t, g)()
+	_, err = g.Begin(context.Background())
+	asLimitError(t, err, ReadLimitHourly)
+}
+
+// ---- 461 暂停 ----
+
+func TestReadGatePausesAfterLimited(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 0)
+
+	finish := mustBegin(t, g)
+	le := g.Limited(461)
+	finish()
+
+	wantUntil := clock.Now().Add(30 * time.Minute)
+	if le.Kind != ReadLimitPaused || le.Status != 461 || !le.RetryAt.Equal(wantUntil) {
+		t.Fatalf("Limited 返回 %+v，want 暂停到 %v", le, wantUntil)
+	}
+	for _, want := range []string{"小红书限流 461", "已暂停到 " + wantUntil.Format("15:04 MST"), "30 分钟后再试", "不会自动重试"} {
+		if !strings.Contains(le.Error(), want) {
+			t.Fatalf("错误信息缺少 %q: %s", want, le.Error())
+		}
+	}
+
+	clock.Advance(10 * time.Minute)
+	_, err := g.Begin(context.Background())
+	got := asLimitError(t, err, ReadLimitPaused)
+	if got.Status != 461 || !got.RetryAt.Equal(wantUntil) || !strings.Contains(got.Error(), "20 分钟后再试") {
+		t.Fatalf("暂停期内的拒绝 = %+v (%s)", got, got.Error())
+	}
+}
+
+func TestReadGateRejectsQueuedReadsAfterLimited(t *testing.T) {
+	g, _ := newTestGate(t, DefaultReadLimits(), 0)
+
+	finishA := mustBegin(t, g)
+	doneB := make(chan error, 1)
+	go func() {
+		_, err := g.Begin(context.Background())
+		doneB <- err
+	}()
+	waitFor(t, "B 进入队列", func() bool { return queueLen(g) == 1 })
+
+	g.Limited(461) // A 读到 461
+	finishA()
+
+	asLimitError(t, <-doneB, ReadLimitPaused)
+	g.mu.Lock()
+	started := len(g.started)
+	g.mu.Unlock()
+	if started != 1 {
+		t.Fatalf("B 在暂停中被拒，不该记为开始；已开始 = %d，want 1", started)
+	}
+}
+
+func TestReadGateResumesAfterPause(t *testing.T) {
+	g, clock := newTestGate(t, DefaultReadLimits(), 60*time.Second)
+
+	finish := mustBegin(t, g)
+	g.Limited(429)
+	finish()
+
+	clock.Advance(30 * time.Minute)
+	mustBegin(t, g)() // 暂停结束，正常放行（间隔早已过去）
+
+	if got := clock.Sleeps(); len(got) != 0 {
+		t.Fatalf("暂停结束后不该再补等，实际睡了 %v", got)
+	}
+}
+
+// ---- 配置 ----
+
+func TestReadLimitsFromEnvDefaults(t *testing.T) {
+	got, err := ReadLimitsFromEnv(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ReadLimits{GapMin: 60 * time.Second, GapMax: 120 * time.Second, HourlyMax: 20, Pause: 30 * time.Minute}
+	if got != want {
+		t.Fatalf("默认值 = %+v，want %+v", got, want)
+	}
+}
+
+func TestReadLimitsFromEnvOverrides(t *testing.T) {
+	env := map[string]string{
+		"XHS_READ_GAP_MIN":     "5s",
+		"XHS_READ_GAP_MAX":     "10s",
+		"XHS_READ_HOURLY_MAX":  "7",
+		"XHS_RATE_LIMIT_PAUSE": "1h",
+	}
+	got, err := ReadLimitsFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ReadLimits{GapMin: 5 * time.Second, GapMax: 10 * time.Second, HourlyMax: 7, Pause: time.Hour}
+	if got != want {
+		t.Fatalf("覆盖值 = %+v，want %+v", got, want)
+	}
+}
+
+func TestReadLimitsFromEnvRejectsInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string // 错误里要点名的变量
+	}{
+		{"时长没写单位", map[string]string{"XHS_READ_GAP_MIN": "60"}, "XHS_READ_GAP_MIN"},
+		{"间隔为负", map[string]string{"XHS_READ_GAP_MIN": "-1s"}, "XHS_READ_GAP_MIN"},
+		{"上限小于下限", map[string]string{"XHS_READ_GAP_MIN": "90s", "XHS_READ_GAP_MAX": "30s"}, "XHS_READ_GAP_MAX"},
+		{"每小时次数不是数字", map[string]string{"XHS_READ_HOURLY_MAX": "many"}, "XHS_READ_HOURLY_MAX"},
+		{"每小时次数为 0", map[string]string{"XHS_READ_HOURLY_MAX": "0"}, "XHS_READ_HOURLY_MAX"},
+		{"暂停为 0", map[string]string{"XHS_RATE_LIMIT_PAUSE": "0s"}, "XHS_RATE_LIMIT_PAUSE"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ReadLimitsFromEnv(func(k string) string { return c.env[k] })
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v，want 点名 %s", err, c.want)
+			}
+		})
+	}
+}

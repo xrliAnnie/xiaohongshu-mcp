@@ -1,0 +1,302 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/sirupsen/logrus"
+)
+
+// 读取限速（FLY-7828）：所有调用方共用一个闸门，读取一个接一个地发，不能连着刷。
+//
+//   - 两次读取之间：从上一次结束到下一次开始，随机等 [GapMin, GapMax]。
+//   - 滚动 1 小时内最多 HourlyMax 次（已开始的 + 排队中的）；超了立即返回，不挂着等。
+//   - 读取中小红书回 461/429：暂停 Pause，期间所有读取（含排队中的）立即返回原因，不自动重试。
+//
+// 状态只在内存里，服务重启后清零。
+
+// readWindow 是每小时上限的滚动窗口。
+const readWindow = time.Hour
+
+// ReadLimits 是读取限速的四个数字，环境变量见 ReadLimitsFromEnv。
+type ReadLimits struct {
+	GapMin    time.Duration // 两次读取之间最短间隔
+	GapMax    time.Duration // 两次读取之间最长间隔
+	HourlyMax int           // 滚动 1 小时内最多读取次数
+	Pause     time.Duration // 收到 461/429 后暂停多久
+}
+
+// DefaultReadLimits 是 founder 定的默认值：60–120 秒、每小时 20 次、暂停 30 分钟。
+func DefaultReadLimits() ReadLimits {
+	return ReadLimits{
+		GapMin:    60 * time.Second,
+		GapMax:    120 * time.Second,
+		HourlyMax: 20,
+		Pause:     30 * time.Minute,
+	}
+}
+
+// ReadLimitsFromEnv 从环境变量读取限速配置，没设的用默认值；非法值返回错误，不悄悄回退默认。
+//
+//	XHS_READ_GAP_MIN / XHS_READ_GAP_MAX  时长，如 60s、2m
+//	XHS_READ_HOURLY_MAX                  整数，>= 1
+//	XHS_RATE_LIMIT_PAUSE                 时长，> 0
+func ReadLimitsFromEnv(getenv func(string) string) (ReadLimits, error) {
+	l := DefaultReadLimits()
+	var err error
+	if l.GapMin, err = envDuration(getenv, "XHS_READ_GAP_MIN", l.GapMin); err != nil {
+		return l, err
+	}
+	if l.GapMax, err = envDuration(getenv, "XHS_READ_GAP_MAX", l.GapMax); err != nil {
+		return l, err
+	}
+	if v := getenv("XHS_READ_HOURLY_MAX"); v != "" {
+		if l.HourlyMax, err = strconv.Atoi(v); err != nil {
+			return l, fmt.Errorf("XHS_READ_HOURLY_MAX=%q 不是整数: %w", v, err)
+		}
+	}
+	if l.Pause, err = envDuration(getenv, "XHS_RATE_LIMIT_PAUSE", l.Pause); err != nil {
+		return l, err
+	}
+
+	switch {
+	case l.GapMin < 0:
+		return l, fmt.Errorf("XHS_READ_GAP_MIN=%s 不能为负", l.GapMin)
+	case l.GapMax < l.GapMin:
+		return l, fmt.Errorf("XHS_READ_GAP_MAX=%s 不能小于 XHS_READ_GAP_MIN=%s", l.GapMax, l.GapMin)
+	case l.HourlyMax < 1:
+		return l, fmt.Errorf("XHS_READ_HOURLY_MAX=%d 至少为 1", l.HourlyMax)
+	case l.Pause <= 0:
+		return l, fmt.Errorf("XHS_RATE_LIMIT_PAUSE=%s 必须大于 0", l.Pause)
+	}
+	return l, nil
+}
+
+func envDuration(getenv func(string) string, name string, def time.Duration) (time.Duration, error) {
+	v := getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q 不是有效时长（例如 90s、30m）: %w", name, v, err)
+	}
+	return d, nil
+}
+
+// ReadLimitKind 区分两种限流：小红书那边限流导致的暂停，和我们自己的每小时上限。
+type ReadLimitKind string
+
+const (
+	ReadLimitPaused ReadLimitKind = "paused"
+	ReadLimitHourly ReadLimitKind = "hourly"
+)
+
+// ReadLimitError 是读取被限速时返回给调用方的错误；Error() 的文字会原样出现在工具结果里。
+type ReadLimitError struct {
+	Kind    ReadLimitKind
+	Status  int           // 仅 Paused：小红书返回的状态码（461 或 429）
+	Max     int           // 仅 Hourly：每小时上限
+	RetryAt time.Time     // 最早能再读的时刻
+	Wait    time.Duration // 出错时距 RetryAt 还有多久
+}
+
+func (e *ReadLimitError) Error() string {
+	at := e.RetryAt.Format("15:04 MST")
+	minutes := int((e.Wait + time.Minute - 1) / time.Minute)
+	if minutes < 1 {
+		minutes = 1
+	}
+	if e.Kind == ReadLimitPaused {
+		return fmt.Sprintf("小红书限流 %d，已暂停到 %s（%d 分钟后再试）。暂停期间不向小红书发读取请求，也不会自动重试。retry_at=%s",
+			e.Status, at, minutes, e.RetryAt.Format(time.RFC3339))
+	}
+	return fmt.Sprintf("限速：滚动 1 小时内最多 %d 次读取，已用完；%d 分钟后再试（%s 起可读）。retry_at=%s",
+		e.Max, minutes, at, e.RetryAt.Format(time.RFC3339))
+}
+
+// ReadGate 是全进程共用的读取闸门。
+type ReadGate struct {
+	limits ReadLimits
+
+	// 时钟、睡眠、随机数是字段，测试里替换。
+	now    func() time.Time
+	sleep  func(ctx context.Context, d time.Duration) error
+	jitter func() time.Duration
+
+	mu           sync.Mutex
+	busy         bool            // 有人持棒（正在等间隔或正在读取）
+	queue        []chan struct{} // 等棒的调用，按到达顺序
+	waiting      int             // 已通过入口检查、还没开始读取的调用数（含持棒等间隔的）
+	started      []time.Time     // 窗口内各次读取的开始时刻，按时间升序
+	nextAllowed  time.Time       // 下一次读取最早可开始的时刻
+	pausedUntil  time.Time
+	pausedStatus int
+}
+
+// NewReadGate 用真实时钟造闸门。
+func NewReadGate(l ReadLimits) *ReadGate {
+	return &ReadGate{
+		limits: l,
+		now:    time.Now,
+		sleep:  sleepContext,
+		jitter: func() time.Duration {
+			if l.GapMax <= l.GapMin {
+				return l.GapMin
+			}
+			return l.GapMin + rand.N(l.GapMax-l.GapMin+1)
+		},
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Begin 等到轮到自己并满足间隔，然后返回 finish；调用方读完（成功、失败、panic 都要）必须调 finish，
+// 否则后面的调用永远排不到。暂停中或每小时上限用完时立即返回 *ReadLimitError；ctx 取消则放弃排队。
+func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
+	g.mu.Lock()
+	if err := g.rejectLocked(g.now()); err != nil {
+		g.mu.Unlock()
+		return nil, err
+	}
+	g.waiting++
+	g.mu.Unlock()
+
+	if err := g.acquireTurn(ctx); err != nil {
+		g.leaveWaiting()
+		return nil, err
+	}
+
+	// 持棒。排队期间前一次读取可能读到了 461，先复查。
+	g.mu.Lock()
+	now := g.now()
+	if err := g.pausedLocked(now); err != nil {
+		g.waiting--
+		g.mu.Unlock()
+		g.releaseTurn()
+		return nil, err
+	}
+	wait := g.nextAllowed.Sub(now)
+	g.mu.Unlock()
+
+	if wait > 0 {
+		logrus.Infof("读取限速：等 %s 后开始", wait.Round(time.Second))
+		if err := g.sleep(ctx, wait); err != nil {
+			g.leaveWaiting()
+			g.releaseTurn()
+			return nil, err
+		}
+	}
+
+	g.mu.Lock()
+	g.waiting--
+	g.started = append(g.started, g.now())
+	g.mu.Unlock()
+	return g.finish, nil
+}
+
+// Limited 记下小红书回了 461/429：暂停所有读取，返回写明原因和恢复时刻的错误。
+func (g *ReadGate) Limited(status int) *ReadLimitError {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pausedUntil = g.now().Add(g.limits.Pause)
+	g.pausedStatus = status
+	logrus.Warnf("小红书限流 %d，暂停读取到 %s", status, g.pausedUntil.Format(time.RFC3339))
+	return &ReadLimitError{Kind: ReadLimitPaused, Status: status, RetryAt: g.pausedUntil, Wait: g.limits.Pause}
+}
+
+// finish 从读取结束算起抽一个随机间隔，再把棒交给队首。
+func (g *ReadGate) finish() {
+	g.mu.Lock()
+	g.nextAllowed = g.now().Add(g.jitter())
+	g.mu.Unlock()
+	g.releaseTurn()
+}
+
+func (g *ReadGate) leaveWaiting() {
+	g.mu.Lock()
+	g.waiting--
+	g.mu.Unlock()
+}
+
+// rejectLocked 是入口检查：暂停中，或窗口内已开始 + 排队中的已达上限，立即拒绝。
+func (g *ReadGate) rejectLocked(now time.Time) error {
+	if err := g.pausedLocked(now); err != nil {
+		return err
+	}
+	for len(g.started) > 0 && !g.started[0].After(now.Add(-readWindow)) {
+		g.started = g.started[1:]
+	}
+	if len(g.started)+g.waiting < g.limits.HourlyMax {
+		return nil
+	}
+	// 最早一次读取滑出窗口就腾出一个位置；窗口里没有已开始的（全在排队）时保守取一整个窗口。
+	retryAt := now.Add(readWindow)
+	if len(g.started) > 0 {
+		retryAt = g.started[0].Add(readWindow)
+	}
+	return &ReadLimitError{Kind: ReadLimitHourly, Max: g.limits.HourlyMax, RetryAt: retryAt, Wait: retryAt.Sub(now)}
+}
+
+func (g *ReadGate) pausedLocked(now time.Time) error {
+	if !now.Before(g.pausedUntil) {
+		return nil
+	}
+	return &ReadLimitError{Kind: ReadLimitPaused, Status: g.pausedStatus, RetryAt: g.pausedUntil, Wait: g.pausedUntil.Sub(now)}
+}
+
+// acquireTurn 按到达顺序取棒；棒由前一个持有者的 releaseTurn 直接交给队首。
+func (g *ReadGate) acquireTurn(ctx context.Context) error {
+	g.mu.Lock()
+	if !g.busy {
+		g.busy = true
+		g.mu.Unlock()
+		return nil
+	}
+	ch := make(chan struct{})
+	g.queue = append(g.queue, ch)
+	g.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		g.mu.Lock()
+		for i, c := range g.queue {
+			if c == ch {
+				g.queue = append(g.queue[:i], g.queue[i+1:]...)
+				g.mu.Unlock()
+				return ctx.Err()
+			}
+		}
+		g.mu.Unlock()
+		// 取消的同时棒已经交过来了：不要，往后传。
+		g.releaseTurn()
+		return ctx.Err()
+	}
+}
+
+func (g *ReadGate) releaseTurn() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.queue) == 0 {
+		g.busy = false
+		return
+	}
+	ch := g.queue[0]
+	g.queue = g.queue[1:]
+	close(ch)
+}

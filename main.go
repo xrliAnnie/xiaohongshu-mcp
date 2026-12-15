@@ -32,6 +32,15 @@ func main() {
 	// 初始化服务
 	xiaohongshuService := NewXiaohongshuService()
 
+	// 读取限速（FLY-7828）：数字来自环境变量，非法值直接退出，不悄悄回默认
+	limits, err := ReadLimitsFromEnv(os.Getenv)
+	if err != nil {
+		logrus.Fatalf("读取限速配置无效: %v", err)
+	}
+	xiaohongshuService.reads = NewReadGate(limits)
+	logrus.Infof("读取限速: 间隔 %s–%s，滚动 1 小时最多 %d 次，遇 461/429 暂停 %s",
+		limits.GapMin, limits.GapMax, limits.HourlyMax, limits.Pause)
+
 	// 读不到凭据时照常提供读工具，写操作保持关闭
 	writeToken, err := loadWriteToken(writeTokenFile)
 	if err != nil {
