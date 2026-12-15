@@ -634,7 +634,7 @@ func saveCookies(page *rod.Page) error {
 
 // readPage 跑一次读取（FLY-7828）：先过限速闸门排队，拿到棒后才开浏览器；读取中站点回 461/429
 // 就取消这次读取，并让闸门暂停所有读取。timeout 从拿到棒之后才开始算，排队时间不吃它。
-func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context, page *rod.Page) error) error {
+func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context, page *rod.Page) error) (err error) {
 	finish, err := s.reads.Begin(ctx)
 	if err != nil {
 		return err
@@ -644,28 +644,40 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var (
+		once    sync.Once
+		limited atomic.Pointer[ReadLimitError]
+	)
+	// 在监听停止之后才执行，此时 limited 已定。
+	defer func() { err = settleRead(limited.Load(), recover(), err) }()
+
 	b := newBrowser()
 	defer b.Close()
 
 	page := b.NewPage()
 	defer page.Close()
 
-	var (
-		once    sync.Once
-		limited atomic.Pointer[ReadLimitError]
-	)
-	watchPlatformLimit(ctx, page, func(status int) {
+	// 先于关页面执行：监听协程退出后才交棒，不会有迟到的 461 回调在后继读取通过暂停检查之后才生效。
+	stopWatch := watchPlatformLimit(ctx, page, func(status int) {
 		once.Do(func() {
 			limited.Store(s.reads.Limited(status))
 			cancel()
 		})
 	})
+	defer stopWatch()
 
-	err = fn(ctx, page)
-	// 读取被 461 打断时，fn 返回的是 context canceled 之类的噪音，换成限流原因；
-	// fn 已经拿到数据就照常返回，暂停对下一次调用生效。
-	if le := limited.Load(); le != nil && err != nil {
-		return le
+	return fn(ctx, page)
+}
+
+// settleRead 决定一次读取最终返回什么：读到 461/429 时，不管 fn 返回的是 context canceled、
+// 被打断的部分数据，还是 rod Must* 的 panic，调用方拿到的都是限流原因（数据不可信，不返回）；
+// 没有限流时原样返回 fn 的错误，panic 照旧往外抛。
+func settleRead(limited *ReadLimitError, recovered any, err error) error {
+	if limited != nil {
+		return limited
+	}
+	if recovered != nil {
+		panic(recovered)
 	}
 	return err
 }

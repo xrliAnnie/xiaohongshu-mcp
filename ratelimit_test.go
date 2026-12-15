@@ -157,8 +157,8 @@ func TestReadLimitsGapIsRandomInRange(t *testing.T) {
 	seen := map[time.Duration]bool{}
 	for i := 0; i < 500; i++ {
 		d := g.jitter()
-		if d < 60*time.Second || d > 120*time.Second {
-			t.Fatalf("间隔 %v 超出 [60s, 120s]", d)
+		if d < 60*time.Second || d >= 120*time.Second {
+			t.Fatalf("间隔 %v 超出 [60s, 120s)", d)
 		}
 		seen[d] = true
 	}
@@ -334,9 +334,9 @@ func TestReadGateRejectsOverHourlyMax(t *testing.T) {
 	if got := len(clock.Sleeps()); got != sleepsBefore {
 		t.Fatalf("超限的调用不该等，却睡了 %d 次", got-sleepsBefore)
 	}
-	wantRetry := starts[0].Add(time.Hour)
+	wantRetry := starts[0].Add(10 * time.Second).Add(time.Hour) // 最早一次读取结束 + 1 小时
 	if !le.RetryAt.Equal(wantRetry) {
-		t.Fatalf("RetryAt = %v，want 窗口内最早一次开始 + 1 小时 = %v", le.RetryAt, wantRetry)
+		t.Fatalf("RetryAt = %v，want 窗口内最早一次读取结束 + 1 小时 = %v", le.RetryAt, wantRetry)
 	}
 	minutes := int((wantRetry.Sub(clock.Now()) + time.Minute - 1) / time.Minute)
 	for _, want := range []string{
@@ -399,6 +399,59 @@ func TestReadGateHourlyWindowSlides(t *testing.T) {
 	asLimitError(t, err, ReadLimitHourly)
 }
 
+// 一次读取占着名额直到它结束后 1 小时：读取很慢时，不能因为「开始」已过 1 小时就放行第 21 次平台读取。
+func TestReadGateSlotLastsUntilOneHourAfterReadEnds(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 1
+	g, clock := newTestGate(t, limits, 0)
+
+	finish := mustBegin(t, g)
+	start := clock.Now()
+	clock.Advance(30 * time.Minute) // 这次读取花了 30 分钟
+	finish()
+
+	clock.Advance(30 * time.Minute) // 距开始 1 小时，距结束只有 30 分钟
+	_, err := g.Begin(context.Background())
+	le := asLimitError(t, err, ReadLimitHourly)
+	if want := start.Add(30 * time.Minute).Add(time.Hour); !le.RetryAt.Equal(want) {
+		t.Fatalf("RetryAt = %v，want 结束 + 1 小时 = %v", le.RetryAt, want)
+	}
+
+	clock.Advance(le.RetryAt.Sub(clock.Now()))
+	mustBegin(t, g)()
+}
+
+// 还在读的那一次一直占着名额，不会因为它开始得早就被当成已过期。
+func TestReadGateRunningReadHoldsItsSlot(t *testing.T) {
+	limits := DefaultReadLimits()
+	limits.HourlyMax = 1
+	g, clock := newTestGate(t, limits, 0)
+
+	finish := mustBegin(t, g)
+	clock.Advance(2 * time.Hour) // 读取跑了 2 小时还没结束
+	_, err := g.Begin(context.Background())
+	le := asLimitError(t, err, ReadLimitHourly)
+	if want := clock.Now().Add(time.Hour); !le.RetryAt.Equal(want) {
+		t.Fatalf("RetryAt = %v，want 至少再等 1 小时 = %v", le.RetryAt, want)
+	}
+	finish()
+}
+
+// 极端配置不能让闸门 panic（finish 持着互斥锁，panic 会让后面的读取全部卡住），也不能把分钟数算溢出。
+func TestReadLimitsExtremeValuesDoNotOverflow(t *testing.T) {
+	g := NewReadGate(ReadLimits{GapMin: 0, GapMax: time.Duration(1<<63 - 1), HourlyMax: 1, Pause: time.Duration(1<<63 - 1)})
+	for i := 0; i < 100; i++ {
+		if d := g.jitter(); d < 0 {
+			t.Fatalf("间隔为负: %v", d)
+		}
+	}
+
+	le := &ReadLimitError{Kind: ReadLimitPaused, Status: 461, RetryAt: time.Now(), Wait: time.Duration(1<<63 - 1)}
+	if !strings.Contains(le.Error(), "153722868 分钟后再试") {
+		t.Fatalf("分钟数溢出: %s", le.Error())
+	}
+}
+
 // ---- 461 暂停 ----
 
 func TestReadGatePausesAfterLimited(t *testing.T) {
@@ -442,7 +495,7 @@ func TestReadGateRejectsQueuedReadsAfterLimited(t *testing.T) {
 
 	asLimitError(t, <-doneB, ReadLimitPaused)
 	g.mu.Lock()
-	started := len(g.started)
+	started := len(g.slots)
 	g.mu.Unlock()
 	if started != 1 {
 		t.Fatalf("B 在暂停中被拒，不该记为开始；已开始 = %d，want 1", started)
@@ -515,4 +568,45 @@ func TestReadLimitsFromEnvRejectsInvalid(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ---- 读取收尾：settleRead ----
+
+func TestSettleReadReportsTheLimitInsteadOfAnythingElse(t *testing.T) {
+	le := &ReadLimitError{Kind: ReadLimitPaused, Status: 461}
+
+	cases := []struct {
+		name      string
+		recovered any
+		err       error
+	}{
+		{"被取消后返回普通错误", nil, context.Canceled},
+		{"被取消后返回部分数据（nil 错误）", nil, nil},
+		{"rod Must* 在取消后 panic", "context canceled", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := settleRead(le, c.recovered, c.err); got != error(le) {
+				t.Fatalf("settleRead = %v，want 限流错误", got)
+			}
+		})
+	}
+}
+
+func TestSettleReadWithoutLimitKeepsTheOriginalOutcome(t *testing.T) {
+	boom := errors.New("boom")
+	if got := settleRead(nil, nil, boom); got != boom {
+		t.Fatalf("普通错误应原样返回，got %v", got)
+	}
+	if got := settleRead(nil, nil, nil); got != nil {
+		t.Fatalf("成功应返回 nil，got %v", got)
+	}
+
+	defer func() {
+		if r := recover(); r != "rod panic" {
+			t.Fatalf("没有限流时 panic 要原样重抛，got %v", r)
+		}
+	}()
+	settleRead(nil, "rod panic", nil)
+	t.Fatal("没有重抛 panic")
 }

@@ -11,15 +11,26 @@ import (
 )
 
 // watchPlatformLimit 监听页面的网络响应：站点自己的域出现 461/429 时调 onLimit(状态码)。
-// ctx 结束时停止监听。必须在页面开始导航之前调用，否则会漏掉最早的请求。
-func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status int)) {
+// 必须在页面开始导航之前调用，否则会漏掉最早的请求。返回的 stop 取消监听并等监听协程退出，
+// stop 返回后不会再有回调；ctx 先结束时监听同样停止。
+func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status int)) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
 	base := configs.BaseURL()
 	// EachEvent 在这里同步打开 Network 域，返回的 wait 放到后台跑。
-	go page.Context(ctx).EachEvent(func(e *proto.NetworkResponseReceived) {
+	wait := page.Context(ctx).EachEvent(func(e *proto.NetworkResponseReceived) {
 		if e.Response != nil && isPlatformLimit(e.Response.Status, e.Response.URL, base) {
 			onLimit(e.Response.Status)
 		}
-	})()
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wait()
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // isPlatformLimit 判断一个响应是不是小红书的限流：状态码是 461（风控）或 429（Too Many Requests），

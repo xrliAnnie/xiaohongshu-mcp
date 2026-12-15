@@ -14,7 +14,9 @@ import (
 // 读取限速（FLY-7828）：所有调用方共用一个闸门，读取一个接一个地发，不能连着刷。
 //
 //   - 两次读取之间：从上一次结束到下一次开始，随机等 [GapMin, GapMax]。
-//   - 滚动 1 小时内最多 HourlyMax 次（已开始的 + 排队中的）；超了立即返回，不挂着等。
+//   - 滚动 1 小时内最多 HourlyMax 次：一次读取从开始起一直占着名额，到它结束后满 1 小时才释放；
+//     排队中的也占名额。超了立即返回，不挂着等。从结束算起，是因为读取前要起浏览器，开始时刻比
+//     真正打到站点的时刻早，只有这样任意 1 小时内打到站点的次数才一定不超过上限。
 //   - 读取中小红书回 461/429：暂停 Pause，期间所有读取（含排队中的）立即返回原因，不自动重试。
 //
 // 状态只在内存里，服务重启后清零。
@@ -107,9 +109,9 @@ type ReadLimitError struct {
 
 func (e *ReadLimitError) Error() string {
 	at := e.RetryAt.Format("15:04 MST")
-	minutes := int((e.Wait + time.Minute - 1) / time.Minute)
-	if minutes < 1 {
-		minutes = 1
+	minutes := int(e.Wait / time.Minute)
+	if e.Wait%time.Minute != 0 || minutes < 1 {
+		minutes++
 	}
 	if e.Kind == ReadLimitPaused {
 		return fmt.Sprintf("小红书限流 %d，已暂停到 %s（%d 分钟后再试）。暂停期间不向小红书发读取请求，也不会自动重试。retry_at=%s",
@@ -132,10 +134,15 @@ type ReadGate struct {
 	busy         bool            // 有人持棒（正在等间隔或正在读取）
 	queue        []chan struct{} // 等棒的调用，按到达顺序
 	waiting      int             // 已通过入口检查、还没开始读取的调用数（含持棒等间隔的）
-	started      []time.Time     // 窗口内各次读取的开始时刻，按时间升序
+	slots        []*readSlot     // 窗口内占着名额的读取，按开始时间升序（读取是串行的，结束时间也升序）
 	nextAllowed  time.Time       // 下一次读取最早可开始的时刻
 	pausedUntil  time.Time
 	pausedStatus int
+}
+
+// readSlot 是一次读取占的名额：开始时就占，结束后满 readWindow 才释放。
+type readSlot struct {
+	endedAt time.Time // 零值表示还在读
 }
 
 // NewReadGate 用真实时钟造闸门。
@@ -148,7 +155,7 @@ func NewReadGate(l ReadLimits) *ReadGate {
 			if l.GapMax <= l.GapMin {
 				return l.GapMin
 			}
-			return l.GapMin + rand.N(l.GapMax-l.GapMin+1)
+			return l.GapMin + rand.N(l.GapMax-l.GapMin) // [GapMin, GapMax)
 		},
 	}
 }
@@ -167,17 +174,27 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // Begin 等到轮到自己并满足间隔，然后返回 finish；调用方读完（成功、失败、panic 都要）必须调 finish，
 // 否则后面的调用永远排不到。暂停中或每小时上限用完时立即返回 *ReadLimitError；ctx 取消则放弃排队。
 func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
+	// 准入检查和排队在同一个临界区里完成，先到的一定排在前面。
 	g.mu.Lock()
 	if err := g.rejectLocked(g.now()); err != nil {
 		g.mu.Unlock()
 		return nil, err
 	}
 	g.waiting++
+	var turn chan struct{}
+	if g.busy {
+		turn = make(chan struct{})
+		g.queue = append(g.queue, turn)
+	} else {
+		g.busy = true
+	}
 	g.mu.Unlock()
 
-	if err := g.acquireTurn(ctx); err != nil {
-		g.leaveWaiting()
-		return nil, err
+	if turn != nil {
+		if err := g.waitTurn(ctx, turn); err != nil {
+			g.leaveWaiting()
+			return nil, err
+		}
 	}
 
 	// 持棒。排队期间前一次读取可能读到了 461，先复查。
@@ -201,11 +218,12 @@ func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
 		}
 	}
 
+	slot := &readSlot{}
 	g.mu.Lock()
 	g.waiting--
-	g.started = append(g.started, g.now())
+	g.slots = append(g.slots, slot)
 	g.mu.Unlock()
-	return g.finish, nil
+	return func() { g.finish(slot) }, nil
 }
 
 // Limited 记下小红书回了 461/429：暂停所有读取，返回写明原因和恢复时刻的错误。
@@ -218,10 +236,12 @@ func (g *ReadGate) Limited(status int) *ReadLimitError {
 	return &ReadLimitError{Kind: ReadLimitPaused, Status: status, RetryAt: g.pausedUntil, Wait: g.limits.Pause}
 }
 
-// finish 从读取结束算起抽一个随机间隔，再把棒交给队首。
-func (g *ReadGate) finish() {
+// finish 记下读取结束的时刻（名额从此刻起再占 1 小时），从此刻起抽一个随机间隔，再把棒交给队首。
+func (g *ReadGate) finish(slot *readSlot) {
 	g.mu.Lock()
-	g.nextAllowed = g.now().Add(g.jitter())
+	now := g.now()
+	slot.endedAt = now
+	g.nextAllowed = now.Add(g.jitter())
 	g.mu.Unlock()
 	g.releaseTurn()
 }
@@ -237,16 +257,17 @@ func (g *ReadGate) rejectLocked(now time.Time) error {
 	if err := g.pausedLocked(now); err != nil {
 		return err
 	}
-	for len(g.started) > 0 && !g.started[0].After(now.Add(-readWindow)) {
-		g.started = g.started[1:]
+	for len(g.slots) > 0 && !g.slots[0].endedAt.IsZero() && !g.slots[0].endedAt.After(now.Add(-readWindow)) {
+		g.slots = g.slots[1:]
 	}
-	if len(g.started)+g.waiting < g.limits.HourlyMax {
+	if len(g.slots)+g.waiting < g.limits.HourlyMax {
 		return nil
 	}
-	// 最早一次读取滑出窗口就腾出一个位置；窗口里没有已开始的（全在排队）时保守取一整个窗口。
+	// 最早一次读取结束满 1 小时就腾出一个位置；最早的还在读，或窗口里一个都没有（全在排队）时，
+	// 真正的时刻只会更晚，这里取「现在 + 1 小时」作为下限。
 	retryAt := now.Add(readWindow)
-	if len(g.started) > 0 {
-		retryAt = g.started[0].Add(readWindow)
+	if len(g.slots) > 0 && !g.slots[0].endedAt.IsZero() {
+		retryAt = g.slots[0].endedAt.Add(readWindow)
 	}
 	return &ReadLimitError{Kind: ReadLimitHourly, Max: g.limits.HourlyMax, RetryAt: retryAt, Wait: retryAt.Sub(now)}
 }
@@ -258,18 +279,8 @@ func (g *ReadGate) pausedLocked(now time.Time) error {
 	return &ReadLimitError{Kind: ReadLimitPaused, Status: g.pausedStatus, RetryAt: g.pausedUntil, Wait: g.pausedUntil.Sub(now)}
 }
 
-// acquireTurn 按到达顺序取棒；棒由前一个持有者的 releaseTurn 直接交给队首。
-func (g *ReadGate) acquireTurn(ctx context.Context) error {
-	g.mu.Lock()
-	if !g.busy {
-		g.busy = true
-		g.mu.Unlock()
-		return nil
-	}
-	ch := make(chan struct{})
-	g.queue = append(g.queue, ch)
-	g.mu.Unlock()
-
+// waitTurn 等棒：棒由前一个持有者的 releaseTurn 按到达顺序直接交给队首。
+func (g *ReadGate) waitTurn(ctx context.Context, ch chan struct{}) error {
 	select {
 	case <-ch:
 		return nil
