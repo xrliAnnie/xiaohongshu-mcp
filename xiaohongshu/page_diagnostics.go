@@ -57,10 +57,15 @@ func readFilterStoreSnapshot(page *rod.Page, group int) (filterStoreSnapshot, st
 	if status != "ok" {
 		return filterStoreSnapshot{State: "unknown"}, status
 	}
+	switch snapshot.State {
+	case "loading", "success", "error", "unknown":
+	default:
+		snapshot.State = "unknown"
+	}
 	return snapshot, status
 }
 
-func collectionSortDiagnostics(page *rod.Page, pf pendingFilter, before filterStoreSnapshot) string {
+func filterSelectionDiagnostics(page *rod.Page, pf pendingFilter, before filterStoreSnapshot) string {
 	probeContext, cancel := context.WithTimeout(context.Background(), diagnosticProbeTimeout)
 	defer cancel()
 	probe := page.Context(probeContext)
