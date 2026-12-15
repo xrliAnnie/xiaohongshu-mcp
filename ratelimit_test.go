@@ -714,6 +714,12 @@ func TestReadLimitsFromEnvFallsBackPerVariable(t *testing.T) {
 		{"上限写对、下限写错：保留写对的上限",
 			map[string]string{"XHS_READ_GAP_MIN": "soon", "XHS_READ_GAP_MAX": "30s"},
 			ReadLimits{GapMin: 30 * time.Second, GapMax: 30 * time.Second, HourlyMax: def.HourlyMax, Pause: def.Pause}, "XHS_READ_GAP_MIN"},
+		{"只设下限 3m，上限没设：保留下限，上限跟上来，不算写错",
+			map[string]string{"XHS_READ_GAP_MIN": "3m"},
+			ReadLimits{GapMin: 3 * time.Minute, GapMax: 3 * time.Minute, HourlyMax: def.HourlyMax, Pause: def.Pause}, ""},
+		{"只设上限 30s，下限没设：保留上限，下限降到它，不算写错",
+			map[string]string{"XHS_READ_GAP_MAX": "30s"},
+			ReadLimits{GapMin: 30 * time.Second, GapMax: 30 * time.Second, HourlyMax: def.HourlyMax, Pause: def.Pause}, ""},
 		{"上限小于下限（两项都写对）：两项都回默认",
 			map[string]string{"XHS_READ_GAP_MIN": "90s", "XHS_READ_GAP_MAX": "30s", "XHS_READ_HOURLY_MAX": "3"},
 			ReadLimits{GapMin: def.GapMin, GapMax: def.GapMax, HourlyMax: 3, Pause: def.Pause}, "XHS_READ_GAP_MAX"},
@@ -724,9 +730,14 @@ func TestReadLimitsFromEnvFallsBackPerVariable(t *testing.T) {
 			if got != c.want {
 				t.Fatalf("限额 = %+v，want %+v", got, c.want)
 			}
-			// 第一条点名写错的变量；上下限因此矛盾时，后面再跟一条说明保留了哪一项。
-			if len(errs) == 0 || len(errs) > 2 || !strings.Contains(errs[0].Error(), c.bad) {
-				t.Fatalf("errs = %v，want 第一条点名 %s", errs, c.bad)
+			if c.bad == "" { // 只设了一头：合法用法，不报错
+				if len(errs) != 0 {
+					t.Fatalf("errs = %v，want 没有错误", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), c.bad) {
+				t.Fatalf("errs = %v，want 一条点名 %s 的错误", errs, c.bad)
 			}
 		})
 	}

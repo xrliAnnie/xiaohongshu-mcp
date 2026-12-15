@@ -52,39 +52,35 @@ func ReadLimitsFromEnv(getenv func(string) string) (ReadLimits, []error) {
 	l := DefaultReadLimits()
 	var errs []error
 
-	duration := func(name string, def time.Duration, ok func(time.Duration) bool, rule string) time.Duration {
+	// duration 返回这一项的值，以及它是不是「明确设了、也写对了」；没设或写错都回默认值。
+	duration := func(name string, def time.Duration, ok func(time.Duration) bool, rule string) (time.Duration, bool) {
 		v := getenv(name)
 		if v == "" {
-			return def
+			return def, false
 		}
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s=%q 不是有效时长（例如 90s、30m）: %w", name, v, err))
-			return def
+			return def, false
 		}
 		if !ok(d) {
 			errs = append(errs, fmt.Errorf("%s=%s %s", name, d, rule))
-			return def
+			return def, false
 		}
-		return d
+		return d, true
 	}
 	nonNegative := func(d time.Duration) bool { return d >= 0 }
 
-	errsBefore := len(errs)
-	l.GapMin = duration("XHS_READ_GAP_MIN", l.GapMin, nonNegative, "不能为负")
-	minBad := len(errs) > errsBefore
-	errsBefore = len(errs)
-	l.GapMax = duration("XHS_READ_GAP_MAX", l.GapMax, nonNegative, "不能为负")
-	maxBad := len(errs) > errsBefore
+	var minSet, maxSet bool
+	l.GapMin, minSet = duration("XHS_READ_GAP_MIN", l.GapMin, nonNegative, "不能为负")
+	l.GapMax, maxSet = duration("XHS_READ_GAP_MAX", l.GapMax, nonNegative, "不能为负")
 	if l.GapMax < l.GapMin {
 		switch {
-		case maxBad: // 上限是默认值顶替的：保留写对的下限，上限跟上来
-			errs = append(errs, fmt.Errorf("XHS_READ_GAP_MIN=%s 大于默认的 XHS_READ_GAP_MAX，上限改为与下限相同", l.GapMin))
+		case minSet && !maxSet: // 只有下限是明确设的：保留它，上限跟上来
 			l.GapMax = l.GapMin
-		case minBad: // 下限是默认值顶替的：保留写对的上限，下限降到它
-			errs = append(errs, fmt.Errorf("XHS_READ_GAP_MAX=%s 小于默认的 XHS_READ_GAP_MIN，下限改为与上限相同", l.GapMax))
+		case maxSet && !minSet: // 只有上限是明确设的：保留它，下限降到它
 			l.GapMin = l.GapMax
-		default: // 两项都写对却互相矛盾：不知道该信哪个，都回默认
+		default: // 两项都明确设了却互相矛盾：不知道该信哪个，都回默认
 			errs = append(errs, fmt.Errorf("XHS_READ_GAP_MAX=%s 不能小于 XHS_READ_GAP_MIN=%s，两项都改用默认值", l.GapMax, l.GapMin))
 			l.GapMin, l.GapMax = DefaultReadLimits().GapMin, DefaultReadLimits().GapMax
 		}
@@ -98,7 +94,7 @@ func ReadLimitsFromEnv(getenv func(string) string) (ReadLimits, []error) {
 			l.HourlyMax = n
 		}
 	}
-	l.Pause = duration("XHS_RATE_LIMIT_PAUSE", l.Pause, func(d time.Duration) bool { return d > 0 }, "必须大于 0")
+	l.Pause, _ = duration("XHS_RATE_LIMIT_PAUSE", l.Pause, func(d time.Duration) bool { return d > 0 }, "必须大于 0")
 	return l, errs
 }
 
