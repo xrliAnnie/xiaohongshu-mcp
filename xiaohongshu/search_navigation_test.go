@@ -85,3 +85,28 @@ func TestSearchTimeoutClassifiesRedirectWithoutSecrets(t *testing.T) {
 		require.NotContains(t, err.Error(), private)
 	}
 }
+
+func TestSearchDiagnosticAfterRequestDeadline(t *testing.T) {
+	page := navigationFixturePage(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<!doctype html><div class="login-container">private-probe-body</div>`)
+	})
+	page.MustNavigate(configs.BaseURL() + "/login?token=private-probe-token").MustWaitLoad()
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	require.ErrorIs(t, expired.Err(), context.DeadlineExceeded)
+
+	boundPage := page.Context(expired)
+	err := browserStepError(boundPage, "fixture probe", expired.Err())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "page_probe=ok")
+	require.ErrorContains(t, err, "final_url=127.0.0.1/login")
+	require.ErrorContains(t, err, "page_type=login")
+	require.NotContains(t, err.Error(), "private-probe")
+
+	require.NoError(t, page.Close())
+	err = browserStepError(boundPage, "fixture probe", expired.Err())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Regexp(t, `page_probe=(browser_error|context_unavailable)\b`, err.Error())
+	require.ErrorContains(t, err, "final_url=unknown")
+	require.NotContains(t, err.Error(), "private-probe")
+}

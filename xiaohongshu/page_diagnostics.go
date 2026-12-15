@@ -8,9 +8,38 @@ import (
 	"time"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/cdp"
+	"github.com/go-rod/rod/lib/proto"
 )
 
-const filterProbeTimeout = 500 * time.Millisecond
+const (
+	filterProbeTimeout     = 500 * time.Millisecond
+	diagnosticProbeTimeout = 2 * time.Second
+)
+
+// Evaluate diagnostics in the current page world without Rod's cached window object.
+// Expose only an enum if the browser call or value read fails.
+func evalDiagnostic(page *rod.Page, expression string, snapshot any) string {
+	result, err := (proto.RuntimeEvaluate{
+		Expression:    expression,
+		ReturnByValue: true,
+		Silent:        true,
+	}).Call(page)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, cdp.ErrCtxNotFound), errors.Is(err, cdp.ErrCtxDestroyed), errors.Is(err, cdp.ErrSessionNotFound):
+		return "context_unavailable"
+	case err != nil:
+		return "browser_error"
+	case result.ExceptionDetails != nil:
+		return "javascript_error"
+	case result.Result == nil || result.Result.Type != proto.RuntimeRemoteObjectTypeObject || result.Result.Value.Unmarshal(snapshot) != nil:
+		return "invalid_snapshot"
+	default:
+		return "ok"
+	}
+}
 
 type filterStoreSnapshot struct {
 	Slot  *int
@@ -22,17 +51,20 @@ const filterStoreSnapshotJS = `(group) => {` + filterStoreJS + `
   return {slot, state: ['loading', 'success', 'error'].includes(state) ? state : 'unknown'};
 }`
 
-func readFilterStoreSnapshot(page *rod.Page, group int) filterStoreSnapshot {
-	value, err := page.Eval(filterStoreSnapshotJS, group)
+func readFilterStoreSnapshot(page *rod.Page, group int) (filterStoreSnapshot, string) {
 	var snapshot filterStoreSnapshot
-	if err != nil || value.Value.Unmarshal(&snapshot) != nil {
-		return filterStoreSnapshot{State: "unknown"}
+	status := evalDiagnostic(page, fmt.Sprintf("(%s)(%d)", filterStoreSnapshotJS, group), &snapshot)
+	if status != "ok" {
+		return filterStoreSnapshot{State: "unknown"}, status
 	}
-	return snapshot
+	return snapshot, status
 }
 
 func collectionSortDiagnostics(page *rod.Page, pf pendingFilter, before filterStoreSnapshot) string {
-	after := readFilterStoreSnapshot(page, pf.groupIdx)
+	probeContext, cancel := context.WithTimeout(context.Background(), diagnosticProbeTimeout)
+	defer cancel()
+	probe := page.Context(probeContext)
+	after, status := readFilterStoreSnapshot(probe, pf.groupIdx)
 	selection := "unknown"
 	changed := "unknown"
 	if after.Slot != nil {
@@ -50,18 +82,20 @@ func collectionSortDiagnostics(page *rod.Page, pf pendingFilter, before filterSt
 
 	// 失败后按标签重新读取节点，旧节点可能已从 DOM 脱离。
 	marker := "unknown"
-	if option, err := findFilterOption(page, pf); err == nil {
-		if value, err := option.Eval(`() => this.isConnected ? this.classList.contains('active') : null`); err == nil {
-			switch value.Value.Val() {
-			case true:
-				marker = "active"
-			case false:
-				marker = "inactive"
+	if probeContext.Err() == nil {
+		if option, err := findFilterOption(probe, pf); err == nil {
+			if value, err := option.Eval(`() => this.isConnected ? this.classList.contains('active') : null`); err == nil {
+				switch value.Value.Val() {
+				case true:
+					marker = "active"
+				case false:
+					marker = "inactive"
+				}
 			}
 		}
 	}
-	return fmt.Sprintf("filter_selection=%s filter_selection_changed=%s filter_option_marker=%s filter_result_state=%s",
-		selection, changed, marker, after.State)
+	return fmt.Sprintf("filter_selection=%s filter_selection_changed=%s filter_option_marker=%s filter_result_state=%s filter_probe=%s",
+		selection, changed, marker, after.State, status)
 }
 
 type pageSnapshot struct {
@@ -96,21 +130,21 @@ const pageSnapshotJS = `() => {
   };
 }`
 
-func browserStepError(ctx context.Context, page *rod.Page, step string, err error) error {
+func browserStepError(page *rod.Page, step string, err error) error {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%s: %w", step, err)
 	}
 
 	// 操作的 deadline 已过，另给只读诊断留一个短窗口。
-	probeContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	probeContext, cancel := context.WithTimeout(context.Background(), diagnosticProbeTimeout)
 	defer cancel()
-	value, probeErr := page.Context(probeContext).Eval(pageSnapshotJS)
 	var snapshot pageSnapshot
-	if probeErr == nil && value.Value.Unmarshal(&snapshot) == nil {
-		return fmt.Errorf("%s: %w (%s)", step, context.DeadlineExceeded, snapshot)
+	status := evalDiagnostic(page.Context(probeContext), "("+pageSnapshotJS+")()", &snapshot)
+	if status == "ok" {
+		return fmt.Errorf("%s: %w (%s page_probe=%s)", step, context.DeadlineExceeded, snapshot, status)
 	}
-	return fmt.Errorf("%s: %w (final_url=unknown page_type=unknown ready_state=unknown initial_state=unknown search_dom=unknown)",
-		step, context.DeadlineExceeded)
+	return fmt.Errorf("%s: %w (final_url=unknown page_type=unknown ready_state=unknown initial_state=unknown search_dom=unknown page_probe=%s)",
+		step, context.DeadlineExceeded, status)
 }
 
 func (s pageSnapshot) String() string {

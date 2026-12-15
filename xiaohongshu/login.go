@@ -21,7 +21,7 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	pp := a.page.Context(ctx).Timeout(60 * time.Second)
 	defer pp.CancelTimeout()
 	if err := pp.Navigate(configs.BaseURL() + "/explore"); err != nil {
-		return false, browserStepError(ctx, a.page, "打开首页", err)
+		return false, browserStepError(a.page, "打开首页", err)
 	}
 
 	// 和收藏夹一样先等页面稳定，但慢资源不能耗尽登录检查的时间。
@@ -29,18 +29,18 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	err := stable.WaitStable(time.Second)
 	stable.CancelTimeout()
 	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return false, browserStepError(ctx, a.page, "等待首页稳定", err)
+		return false, browserStepError(a.page, "等待首页稳定", err)
 	}
 
 	const sidebar = ".main-container .user .link-wrapper .channel"
 	err = pp.Wait(rod.Eval(`(selector) =>
 		document.readyState === 'complete' || !!document.querySelector(selector)`, sidebar))
 	if err != nil {
-		return false, browserStepError(ctx, a.page, "等待登录状态", err)
+		return false, browserStepError(a.page, "等待登录状态", err)
 	}
 	exists, _, err := pp.Has(sidebar)
 	if err != nil {
-		return false, browserStepError(ctx, a.page, "读取登录状态", err)
+		return false, browserStepError(a.page, "读取登录状态", err)
 	}
 	return exists, nil
 }
