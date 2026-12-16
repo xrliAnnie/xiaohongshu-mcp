@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -20,7 +21,9 @@ import (
 )
 
 // XiaohongshuService 小红书业务服务
-type XiaohongshuService struct{}
+type XiaohongshuService struct {
+	reads *ReadGate // 所有读取共用的限速闸门（FLY-7828）
+}
 
 const (
 	shortBrowserOperationTimeout = 90 * time.Second
@@ -33,7 +36,7 @@ const (
 
 // NewXiaohongshuService 创建小红书服务实例
 func NewXiaohongshuService() *XiaohongshuService {
-	return &XiaohongshuService{}
+	return &XiaohongshuService{reads: NewReadGate(DefaultReadLimits())}
 }
 
 // PublishRequest 发布请求
@@ -412,20 +415,11 @@ func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongs
 
 // ListFeeds 获取Feeds列表
 func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	// 创建 Feeds 列表 action
-	action := xiaohongshu.NewFeedsListAction(page)
-
-	// 获取 Feeds 列表
-	feeds, err := action.GetFeedsList(ctx)
+	var feeds []xiaohongshu.Feed
+	err := s.readPage(ctx, shortBrowserOperationTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		feeds, err = xiaohongshu.NewFeedsListAction(page).GetFeedsList(ctx)
+		return err
+	})
 	if err != nil {
 		logrus.Errorf("获取 Feeds 列表失败: %v", err)
 		return nil, err
@@ -440,18 +434,11 @@ func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse,
 }
 
 func (s *XiaohongshuService) SearchFeeds(ctx context.Context, keyword string, limit int, filters ...xiaohongshu.FilterOption) (*FeedsListResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	action := xiaohongshu.NewSearchAction(page)
-
-	feeds, err := action.Search(ctx, keyword, limit, filters...)
+	var feeds []xiaohongshu.Feed
+	err := s.readPage(ctx, shortBrowserOperationTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		feeds, err = xiaohongshu.NewSearchAction(page).Search(ctx, keyword, limit, filters...)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -471,20 +458,11 @@ func (s *XiaohongshuService) GetFeedDetail(ctx context.Context, feedID, xsecToke
 
 // GetFeedDetailWithConfig 使用配置获取Feed详情
 func (s *XiaohongshuService) GetFeedDetailWithConfig(ctx context.Context, feedID, xsecToken string, loadAllComments bool, config xiaohongshu.CommentLoadConfig) (*FeedDetailResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, feedDetailTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	// 创建 Feed 详情 action
-	action := xiaohongshu.NewFeedDetailAction(page)
-
-	// 获取 Feed 详情
-	result, err := action.GetFeedDetailWithConfig(ctx, feedID, xsecToken, loadAllComments, config)
+	var result *xiaohongshu.FeedDetailResponse
+	err := s.readPage(ctx, feedDetailTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		result, err = xiaohongshu.NewFeedDetailAction(page).GetFeedDetailWithConfig(ctx, feedID, xsecToken, loadAllComments, config)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -499,18 +477,11 @@ func (s *XiaohongshuService) GetFeedDetailWithConfig(ctx context.Context, feedID
 
 // UserProfile 获取用户信息
 func (s *XiaohongshuService) UserProfile(ctx context.Context, userID, xsecToken string) (*UserProfileResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	action := xiaohongshu.NewUserProfileAction(page)
-
-	result, err := action.UserProfile(ctx, userID, xsecToken)
+	var result *xiaohongshu.UserProfileResponse
+	err := s.readPage(ctx, shortBrowserOperationTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		result, err = xiaohongshu.NewUserProfileAction(page).UserProfile(ctx, userID, xsecToken)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -661,6 +632,64 @@ func saveCookies(page *rod.Page) error {
 	return cookieLoader.SaveCookies(data)
 }
 
+// readPage 跑一次读取（FLY-7828）：先过限速闸门排队，拿到棒后才开浏览器；读取中站点回 461/429
+// 就取消这次读取，并让闸门暂停所有读取。timeout 从拿到棒之后才开始算，排队时间不吃它。
+func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context, page *rod.Page) error) (err error) {
+	finish, err := s.reads.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var (
+		once    sync.Once
+		limited atomic.Pointer[ReadLimitError]
+	)
+	// 以下 defer 倒序执行：冲刷并取消监听 → 关页面 → 关浏览器 → 等监听协程退出 → settleRead → 取消超时 → 交棒。
+	// 等监听协程放在关浏览器之后（浏览器卡住时关掉它才能让协程返回），放在 settleRead 之前（此时 limited 已定），
+	// 放在交棒之前（不会有迟到的 461 回调在后继读取通过暂停检查之后才生效）。
+	defer func() { err = settleRead(limited.Load(), recover(), err) }()
+
+	var watch *platformWatch
+	defer func() {
+		if watch != nil {
+			watch.wait()
+		}
+	}()
+
+	b := newBrowser()
+	defer b.Close()
+
+	page := b.NewPage()
+	defer page.Close()
+
+	watch = watchPlatformLimit(ctx, page, func(status int) {
+		once.Do(func() {
+			limited.Store(s.reads.Limited(status))
+			cancel()
+		})
+	})
+	defer watch.stop()
+
+	return fn(ctx, page)
+}
+
+// settleRead 决定一次读取最终返回什么：读到 461/429 时，不管 fn 返回的是 context canceled、
+// 被打断的部分数据，还是 rod Must* 的 panic，调用方拿到的都是限流原因（数据不可信，不返回）；
+// 没有限流时原样返回 fn 的错误，panic 照旧往外抛。
+func settleRead(limited *ReadLimitError, recovered any, err error) error {
+	if limited != nil {
+		return limited
+	}
+	if recovered != nil {
+		panic(recovered)
+	}
+	return err
+}
+
 // withBrowserPage 执行需要浏览器页面的操作的通用函数
 func withBrowserPage(fn func(*rod.Page) error) error {
 	b := newBrowser()
@@ -674,18 +703,11 @@ func withBrowserPage(fn func(*rod.Page) error) error {
 
 // GetMyProfile 获取当前登录用户的个人信息
 func (s *XiaohongshuService) GetMyProfile(ctx context.Context) (*UserProfileResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, shortBrowserOperationTimeout)
-	defer cancel()
-
 	var result *xiaohongshu.UserProfileResponse
-	var err error
-
-	err = withBrowserPage(func(page *rod.Page) error {
-		action := xiaohongshu.NewUserProfileAction(page)
-		result, err = action.GetMyProfileViaSidebar(ctx)
+	err := s.readPage(ctx, shortBrowserOperationTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		result, err = xiaohongshu.NewUserProfileAction(page).GetMyProfileViaSidebar(ctx)
 		return err
 	})
-
 	if err != nil {
 		return nil, err
 	}
@@ -701,32 +723,24 @@ func (s *XiaohongshuService) GetMyProfile(ctx context.Context) (*UserProfileResp
 
 // ListCollections 列出当前登录用户的收藏夹
 func (s *XiaohongshuService) ListCollections(ctx context.Context, limit int) ([]xiaohongshu.Collection, error) {
-	ctx, cancel := context.WithTimeout(ctx, savedContentTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	action := xiaohongshu.NewSavedContentAction(page)
-	return action.ListCollections(ctx, limit)
+	var collections []xiaohongshu.Collection
+	err := s.readPage(ctx, savedContentTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		collections, err = xiaohongshu.NewSavedContentAction(page).ListCollections(ctx, limit)
+		return err
+	})
+	return collections, err
 }
 
 // GetCollectionContent 获取指定专辑的内容
 func (s *XiaohongshuService) GetCollectionContent(ctx context.Context, collectionID string, limit int) (*BoardNotesResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, savedContentTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	action := xiaohongshu.NewSavedContentAction(page)
-	notes, total, err := action.GetCollectionContent(ctx, collectionID, limit)
+	var (
+		notes []xiaohongshu.BoardNote
+		total int
+	)
+	err := s.readPage(ctx, savedContentTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		notes, total, err = xiaohongshu.NewSavedContentAction(page).GetCollectionContent(ctx, collectionID, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -740,17 +754,11 @@ func (s *XiaohongshuService) GetCollectionContent(ctx context.Context, collectio
 
 // ListSavedContent 获取全部收藏内容
 func (s *XiaohongshuService) ListSavedContent(ctx context.Context, limit int) (*FeedsListResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, savedContentTimeout)
-	defer cancel()
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	action := xiaohongshu.NewSavedContentAction(page)
-	feeds, err := action.ListSavedContent(ctx, limit)
+	var feeds []xiaohongshu.Feed
+	err := s.readPage(ctx, savedContentTimeout, func(ctx context.Context, page *rod.Page) (err error) {
+		feeds, err = xiaohongshu.NewSavedContentAction(page).ListSavedContent(ctx, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
