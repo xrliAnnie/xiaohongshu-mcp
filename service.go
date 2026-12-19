@@ -688,7 +688,8 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 		defer page.Close()
 	} else {
 		trace.Step("启动浏览器")
-		b, err := browser.NewSearchBrowser(budget, configs.IsHeadless(), xiaohongshu.SearchDiagnosticTimeout+fenceTimeout, browser.WithBinPath(configs.GetBinPath()))
+		var b *browser.SearchBrowser
+		b, err = browser.NewSearchBrowser(budget, configs.IsHeadless(), xiaohongshu.SearchDiagnosticTimeout+fenceTimeout, browser.WithBinPath(configs.GetBinPath()))
 		if err != nil {
 			trace.Fail(err)
 			return fmt.Errorf("启动搜索浏览器: %w", err)
@@ -704,12 +705,11 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 			}
 		}()
 		trace.Step("创建页面")
-		p, err := b.NewPage(ctx)
+		page, err = b.NewPage(ctx)
 		if err != nil {
 			trace.Fail(err)
 			return fmt.Errorf("创建搜索页面: %w", err)
 		}
-		page = p
 		trace.Opened()
 		defer func() {
 			trace.Step("关闭页面")
