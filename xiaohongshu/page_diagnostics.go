@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	filterProbeTimeout     = 500 * time.Millisecond
-	diagnosticProbeTimeout = 2 * time.Second
+	filterProbeTimeout      = 500 * time.Millisecond
+	SearchDiagnosticTimeout = 2 * time.Second
 )
 
 // Evaluate diagnostics in the current page world without Rod's cached window object.
@@ -65,9 +65,7 @@ func readFilterStoreSnapshot(page *rod.Page, group int) (filterStoreSnapshot, st
 	return snapshot, status
 }
 
-func filterSelectionDiagnostics(page *rod.Page, pf pendingFilter, before filterStoreSnapshot) string {
-	probeContext, cancel := context.WithTimeout(context.Background(), diagnosticProbeTimeout)
-	defer cancel()
+func filterSelectionDiagnosticsWithContext(probeContext context.Context, page *rod.Page, pf pendingFilter, before filterStoreSnapshot) string {
 	probe := page.Context(probeContext)
 	after, status := readFilterStoreSnapshot(probe, pf.groupIdx)
 	selection := "unknown"
@@ -136,20 +134,30 @@ const pageSnapshotJS = `() => {
 }`
 
 func browserStepError(page *rod.Page, step string, err error) error {
+	return browserStepErrorWithTrace(page, nil, step, err, nil)
+}
+
+func browserStepErrorWithTrace(page *rod.Page, trace *SearchTrace, step string, err error, filterProbe func(context.Context) string) error {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%s: %w", step, err)
 	}
 
-	// 操作的 deadline 已过，另给只读诊断留一个短窗口。
-	probeContext, cancel := context.WithTimeout(context.Background(), diagnosticProbeTimeout)
+	// The expired operation and its two read-only probes share no cancellation.
+	// Both probes fit inside a single diagnostic window.
+	probeContext, cancel := context.WithTimeout(context.Background(), SearchDiagnosticTimeout)
 	defer cancel()
 	var snapshot pageSnapshot
 	status := evalDiagnostic(page.Context(probeContext), "("+pageSnapshotJS+")()", &snapshot)
+	diagnostic := "final_url=unknown page_type=unknown ready_state=unknown initial_state=unknown search_dom=unknown"
 	if status == "ok" {
-		return fmt.Errorf("%s: %w (%s page_probe=%s)", step, context.DeadlineExceeded, snapshot, status)
+		diagnostic = snapshot.String()
 	}
-	return fmt.Errorf("%s: %w (final_url=unknown page_type=unknown ready_state=unknown initial_state=unknown search_dom=unknown page_probe=%s)",
-		step, context.DeadlineExceeded, status)
+	diagnostic += " page_probe=" + status
+	if filterProbe != nil {
+		diagnostic += " " + filterProbe(probeContext)
+	}
+	trace.Diagnostic(diagnostic)
+	return fmt.Errorf("%s: %w (%s)", step, context.DeadlineExceeded, diagnostic)
 }
 
 func (s pageSnapshot) String() string {

@@ -39,7 +39,7 @@ type platformWatch struct {
 func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status int)) *platformWatch {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	w := &platformWatch{
-		page:     page,
+		page:     page.Context(context.WithoutCancel(ctx)),
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		fence:    make(chan struct{}),
@@ -70,10 +70,14 @@ func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status
 // stop 先冲刷再取消监听。事件从 Chrome 到回调要经过几级异步队列，直接取消会丢掉已经发出、还没
 // 处理的响应事件；所以让页面发一个只有我们认得的 data: 请求（不出网），等它的 requestWillBeSent
 // 回到回调：Chrome 按发生顺序发事件，此前发出的响应事件都已处理完。最多等 fenceTimeout。
-func (w *platformWatch) stop() {
+func (w *platformWatch) stop() <-chan struct{} {
 	// 放后台：浏览器卡住时 CDP 写可能阻塞，不能拖住收尾；浏览器关掉后它会自己返回。
+	flushed := make(chan struct{})
 	go func() {
-		_, _ = w.page.Timeout(fenceTimeout).Eval(`(u) => fetch(u).then(() => {}, () => {})`, w.fenceURL)
+		defer close(flushed)
+		page := w.page.Timeout(fenceTimeout)
+		defer page.CancelTimeout()
+		_, _ = page.Eval(`(u) => fetch(u).then(() => {}, () => {})`, w.fenceURL)
 	}()
 	timer := time.NewTimer(fenceTimeout)
 	defer timer.Stop()
@@ -82,6 +86,7 @@ func (w *platformWatch) stop() {
 	case <-timer.C:
 	}
 	w.cancel()
+	return flushed
 }
 
 // wait 等监听协程退出，之后不会再有回调。要在浏览器关掉之后调：rod 取消监听时会发一条

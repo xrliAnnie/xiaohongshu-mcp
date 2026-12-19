@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ func navigationFixturePage(t *testing.T, handler http.HandlerFunc) *rod.Page {
 	t.Setenv("COOKIES_PATH", filepath.Join(t.TempDir(), "cookies.json"))
 	configs.InitBaseURL()
 
-	b := browser.NewBrowser(true)
+	b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 	t.Cleanup(b.Close)
 	page := b.NewPage()
 	t.Cleanup(func() { _ = page.Close() })
@@ -109,4 +110,31 @@ func TestSearchDiagnosticAfterRequestDeadline(t *testing.T) {
 	require.Regexp(t, `page_probe=(browser_error|context_unavailable)\b`, err.Error())
 	require.ErrorContains(t, err, "final_url=unknown")
 	require.NotContains(t, err.Error(), "private-probe")
+}
+
+func isolatedFixtureChrome(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv("XHS_TEST_BROWSER_BIN")
+	if bin == "" {
+		bin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+	}
+	_, err := os.Stat(bin)
+	require.NoError(t, err)
+	wrapper := filepath.Join(t.TempDir(), "chrome")
+	quoted := "'" + strings.ReplaceAll(bin, "'", `'\''`) + "'"
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\nexec "+quoted+" --use-mock-keychain --password-store=basic \"$@\"\n"), 0700))
+	return wrapper
+}
+
+func TestSearchTraceRecordsCurrentKeywordStage(t *testing.T) {
+	page := navigationFixturePage(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<!doctype html><div id="app">private-fixture-payload</div>`)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	trace := NewSearchTrace(1, 2, time.Now())
+	_, err := NewSearchAction(page).Search(trace.Context(ctx), "private-fixture-keyword", 12)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, trace.Description(), "等待当前搜索结果")
+	require.NotContains(t, trace.Description(), "private-fixture")
 }

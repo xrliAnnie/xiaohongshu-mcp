@@ -315,7 +315,8 @@ func (s *AppServer) handleSearchFeeds(ctx context.Context, args SearchFeedsArgs)
 		}
 	}
 
-	logrus.Infof("MCP: 搜索Feeds - 关键词: %s", args.Keyword)
+	trace := xiaohongshu.SearchTraceFrom(ctx)
+	logrus.WithField("search_seq", trace.ID()).Infof("MCP: 搜索Feeds - 关键词: %s", args.Keyword)
 
 	// 将 MCP 的 FilterOption 转换为 xiaohongshu.FilterOption
 	filter := xiaohongshu.FilterOption{
@@ -343,6 +344,8 @@ func (s *AppServer) handleSearchFeeds(ctx context.Context, args SearchFeedsArgs)
 		}
 	}
 
+	trace.Counts(result.Feeds)
+	trace.Step("构造工具结果")
 	// 格式化输出，转换为JSON字符串
 	jsonData, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
