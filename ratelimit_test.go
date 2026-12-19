@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 // 假时钟：Sleep 不真睡，只把时间往前拨，并记下每次睡了多久。
@@ -782,4 +784,52 @@ func TestSettleReadWithoutLimitKeepsTheOriginalOutcome(t *testing.T) {
 	}()
 	settleRead(nil, "rod panic", nil)
 	t.Fatal("没有重抛 panic")
+}
+
+func TestSearchDeadlineDoesNotShortenReadGap(t *testing.T) {
+	for _, gap := range []time.Duration{15 * time.Second, 29 * time.Second, 119 * time.Second} {
+		t.Run(gap.String(), func(t *testing.T) {
+			gate, clock := newTestGate(t, DefaultReadLimits(), gap)
+			mustBegin(t, gate)()
+			trace := xiaohongshu.NewSearchTrace(0, 1, time.Now())
+			ctx, cancel := context.WithCancel(trace.Context(context.Background()))
+			defer cancel()
+			entered := make(chan time.Duration, 1)
+			gate.sleep = func(ctx context.Context, wait time.Duration) error {
+				entered <- wait
+				<-ctx.Done()
+				return context.DeadlineExceeded
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := gate.Begin(ctx)
+				done <- err
+			}()
+			select {
+			case wait := <-entered:
+				if wait != gap {
+					t.Errorf("wait = %s, want %s", wait, gap)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("did not enter gap")
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("gap ended with %v", err)
+			}
+			if !strings.Contains(trace.Description(), "等读取间隔") {
+				t.Fatalf("wrong phase: %s", trace.Description())
+			}
+			gate.mu.Lock()
+			if len(gate.slots) != 1 || gate.waiting != 0 || gate.busy {
+				t.Errorf("expired search counted or kept the read slot")
+			}
+			gate.mu.Unlock()
+			gate.sleep = clock.Sleep
+			mustBegin(t, gate)()
+			if sleeps := clock.Sleeps(); len(sleeps) != 1 || sleeps[0] != gap {
+				t.Fatalf("next reader saw a different gap: %v", sleeps)
+			}
+		})
+	}
 }

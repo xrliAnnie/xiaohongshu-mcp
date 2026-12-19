@@ -1,7 +1,10 @@
 package xiaohongshu
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -9,9 +12,8 @@ import (
 )
 
 // scrollAndCollectFeeds 滚动页面加载更多搜索结果，按 Feed.ID 去重
-func scrollAndCollectFeeds(page *rod.Page, initialFeeds []Feed, limit int) []Feed {
-	// 确保翻页有超时保护，防止单次 WaitStable/Eval 无限等待
-	page = page.Timeout(60 * time.Second)
+func scrollAndCollectFeeds(ctx context.Context, page *rod.Page, initialFeeds []Feed, limit int) ([]Feed, error) {
+	trace := SearchTraceFrom(ctx)
 
 	seen := make(map[string]bool, len(initialFeeds))
 	var allFeeds []Feed
@@ -22,29 +24,48 @@ func scrollAndCollectFeeds(page *rod.Page, initialFeeds []Feed, limit int) []Fee
 		}
 	}
 
-	if len(allFeeds) >= limit {
-		return allFeeds[:limit]
+	stop := func(step string, err error) ([]Feed, error) {
+		if callerErr := ctx.Err(); callerErr != nil {
+			err = callerErr
+		} else if errors.Is(err, context.DeadlineExceeded) && slices.ContainsFunc(allFeeds, IsSearchNote) {
+			trace.Log("pagination", "inner_timeout_partial")
+			return allFeeds, nil
+		}
+		trace.Fail(err)
+		return nil, browserStepErrorWithTrace(page, trace, step, err, nil)
 	}
 
 	const maxStale = 5
 	staleCount := 0
 
 	for staleCount < maxStale && len(allFeeds) < limit {
-		// 使用 JS 滚动触发懒加载（比 Mouse.Scroll 更可靠）
-		if _, err := page.Eval(`() => window.scrollBy(0, 1500)`); err != nil {
-			logrus.Warnf("翻页滚动失败: %v", err)
-			break
+		step := "滚动搜索结果"
+		trace.Step(step)
+		if err := page.GetContext().Err(); err != nil {
+			return stop(step, err)
 		}
-		time.Sleep(2 * time.Second)
+		if _, err := page.Eval(`() => window.scrollBy(0, 1500)`); err != nil {
+			return stop(step, err)
+		}
 
-		// 等待页面稳定
-		_ = page.WaitStable(1 * time.Second)
+		step = "等翻页结果稳定"
+		trace.Step(step)
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-page.GetContext().Done():
+			timer.Stop()
+			return stop(step, page.GetContext().Err())
+		case <-timer.C:
+		}
+		if err := page.WaitStable(time.Second); err != nil {
+			return stop(step, err)
+		}
 
-		// 重读 __INITIAL_STATE__ 中的 feeds
+		step = "重读搜索结果"
+		trace.Step(step)
 		obj, err := page.Eval(readFeedsJS)
 		if err != nil {
-			logrus.Warnf("翻页读取 feeds 失败（可能超时）: %v", err)
-			break
+			return stop(step, err)
 		}
 
 		raw := obj.Value.String()
@@ -55,7 +76,7 @@ func scrollAndCollectFeeds(page *rod.Page, initialFeeds []Feed, limit int) []Fee
 
 		var feeds []Feed
 		if err := json.Unmarshal([]byte(raw), &feeds); err != nil {
-			logrus.Warnf("翻页解析 feeds 失败: %v", err)
+			trace.Log("pagination", "invalid_feeds")
 			staleCount++
 			continue
 		}
@@ -78,10 +99,17 @@ func scrollAndCollectFeeds(page *rod.Page, initialFeeds []Feed, limit int) []Fee
 		logrus.Infof("翻页: 本次新增 %d 条, 总计 %d/%d", newCount, len(allFeeds), limit)
 	}
 
-	if len(allFeeds) > limit {
-		return allFeeds[:limit]
+	if err := ctx.Err(); err != nil {
+		return stop("翻页结束", err)
 	}
-	return allFeeds
+	if len(allFeeds) > limit {
+		allFeeds = allFeeds[:limit]
+	}
+	return allFeeds, nil
+}
+
+func IsSearchNote(feed Feed) bool {
+	return feed.ID != "" && feed.NoteCard.Type != ""
 }
 
 // readFeedsJS 读取 __INITIAL_STATE__ 中 feeds 数据的 JS 脚本

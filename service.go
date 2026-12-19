@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -22,7 +23,8 @@ import (
 
 // XiaohongshuService 小红书业务服务
 type XiaohongshuService struct {
-	reads *ReadGate // 所有读取共用的限速闸门（FLY-7828）
+	reads                *ReadGate // 所有读取共用的限速闸门（FLY-7828）
+	directSearchSequence atomic.Uint64
 }
 
 const (
@@ -434,6 +436,13 @@ func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse,
 }
 
 func (s *XiaohongshuService) SearchFeeds(ctx context.Context, keyword string, limit int, filters ...xiaohongshu.FilterOption) (*FeedsListResponse, error) {
+	if xiaohongshu.SearchTraceFrom(ctx) == nil {
+		started := time.Now()
+		trace := xiaohongshu.NewSearchTrace(0, s.directSearchSequence.Add(1), started)
+		operation, cancel := context.WithDeadline(trace.Context(ctx), started.Add(searchResponseBudget))
+		defer cancel()
+		ctx = operation
+	}
 	var feeds []xiaohongshu.Feed
 	err := s.readPage(ctx, shortBrowserOperationTimeout, func(ctx context.Context, page *rod.Page) (err error) {
 		feeds, err = xiaohongshu.NewSearchAction(page).Search(ctx, keyword, limit, filters...)
@@ -635,45 +644,114 @@ func saveCookies(page *rod.Page) error {
 // readPage 跑一次读取（FLY-7828）：先过限速闸门排队，拿到棒后才开浏览器；读取中站点回 461/429
 // 就取消这次读取，并让闸门暂停所有读取。timeout 从拿到棒之后才开始算，排队时间不吃它。
 func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context, page *rod.Page) error) (err error) {
+	trace := xiaohongshu.SearchTraceFrom(ctx)
 	finish, err := s.reads.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer finish()
+	defer func() {
+		trace.Step("交还读取名额")
+		finish()
+		trace.Log("release", "slot_released")
+	}()
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	budget, cancelBudget := context.WithTimeout(ctx, timeout)
+	defer cancelBudget()
+	ctx, cancel := context.WithCancel(budget)
 	defer cancel()
 
 	var (
 		once    sync.Once
 		limited atomic.Pointer[ReadLimitError]
 	)
-	// 以下 defer 倒序执行：冲刷并取消监听 → 关页面 → 关浏览器 → 等监听协程退出 → settleRead → 取消超时 → 交棒。
-	// 等监听协程放在关浏览器之后（浏览器卡住时关掉它才能让协程返回），放在 settleRead 之前（此时 limited 已定），
-	// 放在交棒之前（不会有迟到的 461 回调在后继读取通过暂停检查之后才生效）。
+	// Flush, close the page, stop the browser, join the listener, settle the
+	// result, and only then release the read slot.
 	defer func() { err = settleRead(limited.Load(), recover(), err) }()
 
 	var watch *platformWatch
+	var flushed <-chan struct{}
 	defer func() {
 		if watch != nil {
+			trace.Step("等限流监听退出")
 			watch.wait()
+			if trace != nil && flushed != nil {
+				<-flushed
+			}
 		}
 	}()
 
-	b := newBrowser()
-	defer b.Close()
+	var page *rod.Page
+	if trace == nil {
+		b := newBrowser()
+		defer b.Close()
+		page = b.NewPage()
+		defer page.Close()
+	} else {
+		trace.Step("启动浏览器")
+		var b *browser.SearchBrowser
+		b, err = browser.NewSearchBrowser(budget, configs.IsHeadless(), xiaohongshu.SearchDiagnosticTimeout+fenceTimeout, browser.WithBinPath(configs.GetBinPath()))
+		if err != nil {
+			trace.Fail(err)
+			return fmt.Errorf("启动搜索浏览器: %w", err)
+		}
+		defer func() {
+			trace.Step("关闭浏览器")
+			if closeErr := b.Close(budget, func() { trace.Step("等待浏览器退出") }); closeErr != nil {
+				trace.Fail(closeErr)
+				trace.Log("cleanup", "browser_close_error")
+				if err == nil {
+					err = fmt.Errorf("关闭搜索浏览器: %w", closeErr)
+				}
+			}
+		}()
+		trace.Step("创建页面")
+		page, err = b.NewPage(ctx)
+		if err != nil {
+			trace.Fail(err)
+			return fmt.Errorf("创建搜索页面: %w", err)
+		}
+		trace.Opened()
+		defer func() {
+			trace.Step("关闭页面")
+			if budget.Err() != nil {
+				return
+			}
+			if closeErr := page.Context(budget).Close(); closeErr != nil {
+				trace.Fail(closeErr)
+				trace.Log("cleanup", "page_close_error")
+				if err == nil {
+					err = fmt.Errorf("关闭搜索页面: %w", closeErr)
+				}
+			}
+		}()
+	}
 
-	page := b.NewPage()
-	defer page.Close()
-
+	trace.Step("安装限流监听")
 	watch = watchPlatformLimit(ctx, page, func(status int) {
 		once.Do(func() {
-			limited.Store(s.reads.Limited(status))
+			reason := s.reads.Limited(status)
+			limited.Store(reason)
+			if run, ok := ctx.Value(searchExecutionKey{}).(*searchExecution); ok {
+				run.limited.Store(reason)
+			}
 			cancel()
 		})
 	})
-	defer watch.stop()
+	defer func() {
+		trace.Step("冲刷限流监听")
+		flushed = watch.stop()
+	}()
+	defer func() {
+		if p := recover(); p != nil {
+			trace.Fail(errors.New("read panic"))
+			panic(p)
+		}
+		trace.Fail(err)
+	}()
 
+	if trace != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return fn(ctx, page)
 }
 

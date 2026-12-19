@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
 	"golang.org/x/sys/unix"
 )
@@ -63,7 +65,7 @@ func TestTimeoutE2E(t *testing.T) {
 		_, outcome.err = NewXiaohongshuService().SearchFeeds(context.Background(), "timeout-fixture", 1)
 	}()
 
-	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
+	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout, false)
 	outcome := waitForServiceOutcome(t, outcomeCh, searchReturnTimeout)
 	t.Logf("SearchFeeds finished after %s (panic=%v, err=%v)", outcome.elapsed, outcome.panic, outcome.err)
 
@@ -102,7 +104,7 @@ func TestConstructorStall(t *testing.T) {
 		_, outcome.err = NewXiaohongshuService().ListFeeds(context.Background())
 	}()
 
-	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
+	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout, true)
 	outcome := waitForServiceOutcome(t, outcomeCh, searchReturnTimeout)
 	t.Logf("ListFeeds constructor finished after %s (panic=%v, err=%v)", outcome.elapsed, outcome.panic, outcome.err)
 
@@ -134,7 +136,7 @@ func TestQrcodeCleanup(t *testing.T) {
 		_, outcome.err = NewXiaohongshuService().GetLoginQrcode(context.Background())
 	}()
 
-	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout)
+	lineage := captureRodLineage(t, os.Getpid(), existingProfiles, outcomeCh, processCaptureTimeout, true)
 	outcome := waitForServiceOutcome(t, outcomeCh, searchReturnTimeout)
 	t.Logf("GetLoginQrcode finished after %s (panic=%v, err=%v)", outcome.elapsed, outcome.panic, outcome.err)
 
@@ -174,7 +176,10 @@ func configureBrowserTestEnvironment(t *testing.T, baseURL string) {
 
 	configs.InitBaseURL()
 	configs.InitHeadless(true)
-	configs.SetBinPath(integrationBrowserBin(t))
+	wrapper := filepath.Join(t.TempDir(), "chrome")
+	path := "'" + strings.ReplaceAll(integrationBrowserBin(t), "'", `'\''`) + "'"
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\nexec "+path+" --use-mock-keychain --password-store=basic \"$@\"\n"), 0700))
+	configs.SetBinPath(wrapper)
 }
 
 func integrationBrowserBin(t *testing.T) string {
@@ -220,7 +225,7 @@ func waitForServiceOutcome(t *testing.T, outcomeCh <-chan serviceCallOutcome, ti
 	}
 }
 
-func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]struct{}, outcomeCh <-chan serviceCallOutcome, timeout time.Duration) []processIdentity {
+func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]struct{}, outcomeCh <-chan serviceCallOutcome, timeout time.Duration, guarded bool) []processIdentity {
 	t.Helper()
 
 	deadline := time.Now().Add(timeout)
@@ -259,6 +264,10 @@ func captureRodLineage(t *testing.T, rootPID int, existingProfiles map[string]st
 			if !isDescendantOf(process.pid, rootPID) {
 				lastIssue = fmt.Sprintf("pid=%d was not a descendant of test pid=%d", pid, rootPID)
 				continue
+			}
+
+			if !guarded {
+				return []processIdentity{process}
 			}
 
 			guard, guardErr := processIdentityForPID(process.ppid)
@@ -433,4 +442,31 @@ func waitForExactProcessExit(t *testing.T, identities []processIdentity, timeout
 
 func commandHash(command string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(command)))
+}
+
+func TestSearchQueuedToolErrorWithin120Seconds(t *testing.T) {
+	gate := NewReadGate(DefaultReadLimits())
+	finish := mustBegin(t, gate)
+	t.Cleanup(finish)
+	server, session, _ := newSearchHTTPFixture(t, gate, "2025-06-18")
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	start := time.Now()
+	resp, err := server.Client().Do(searchPOST(ctx, server.URL+"/mcp", session, searchCall(2)))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var rpc struct {
+		Result struct {
+			IsError bool
+			Content []struct{ Text string }
+		}
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&rpc))
+	elapsed := time.Since(start)
+	t.Logf("complete search tool response received after %s", elapsed)
+	require.Less(t, elapsed, 120*time.Second)
+	require.True(t, rpc.Result.IsError)
+	require.NotEmpty(t, rpc.Result.Content)
+	require.Contains(t, rpc.Result.Content[0].Text, "等前一次读取结束")
+	waitFor(t, "expired search left queue", func() bool { return queueLen(gate) == 0 })
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 // 读取限速（FLY-7828）：所有调用方共用一个闸门，读取一个接一个地发，不能连着刷。
@@ -189,6 +190,9 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // Begin 等到轮到自己并满足间隔，然后返回 finish；调用方读完（成功、失败、panic 都要）必须调 finish，
 // 否则后面的调用永远排不到。暂停中或每小时上限用完时立即返回 *ReadLimitError；ctx 取消则放弃排队。
 func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
+	trace := xiaohongshu.SearchTraceFrom(ctx)
+	trace.Step("检查读取名额")
+	defer func() { trace.Fail(err) }()
 	// 准入检查和排队在同一个临界区里完成，先到的一定排在前面。
 	g.mu.Lock()
 	if err := g.rejectLocked(g.now()); err != nil {
@@ -206,6 +210,7 @@ func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
 	g.mu.Unlock()
 
 	if turn != nil {
+		trace.Step("等前一次读取结束")
 		if err := g.waitTurn(ctx, turn); err != nil {
 			g.leaveWaiting()
 			return nil, err
@@ -225,6 +230,7 @@ func (g *ReadGate) Begin(ctx context.Context) (finish func(), err error) {
 	g.mu.Unlock()
 
 	if wait > 0 {
+		trace.Step("等读取间隔")
 		logrus.Infof("读取限速：等 %s 后开始", wait.Round(time.Second))
 		if err := g.sleep(ctx, wait); err != nil {
 			g.leaveWaiting()

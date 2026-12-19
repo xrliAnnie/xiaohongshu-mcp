@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
+	"github.com/stretchr/testify/require"
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 // 站点回 461：真浏览器收到后，这次读取要尽快结束并返回限流原因，后面的读取不再发请求。
@@ -183,4 +186,31 @@ func TestWatchPlatformLimitProcessesPendingEventsBeforeItStops(t *testing.T) {
 		t.Fatalf("stop 返回时回调只处理了 %d 个 461 事件，want 2（排队的事件被丢了）", got)
 	}
 	w.wait()
+}
+
+func TestSearchReadSurfacesCleanupFailure(t *testing.T) {
+	site := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(site.Close)
+	configureBrowserTestEnvironment(t, site.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	trace := xiaohongshu.NewSearchTrace(0, 1, time.Now())
+	svc := NewXiaohongshuService()
+	err := svc.readPage(trace.Context(ctx), 30*time.Second, func(_ context.Context, page *rod.Page) error {
+		// The read already produced its data. End this fixture's owned browser
+		// before cleanup to make the outgoing page-close operation fail.
+		_ = (proto.BrowserClose{}).Call(page.Browser())
+		waitFor(t, "browser CDP stopped", func() bool {
+			_, err := (proto.BrowserGetVersion{}).Call(page.Browser())
+			return err != nil
+		})
+		return nil
+	})
+	require.ErrorContains(t, err, "关闭搜索页面")
+	require.Contains(t, trace.Description(), "关闭页面")
+	svc.reads.mu.Lock()
+	defer svc.reads.mu.Unlock()
+	require.False(t, svc.reads.busy)
+	require.Len(t, svc.reads.slots, 1)
 }
