@@ -133,7 +133,7 @@ func TestFindFilterOptionSkipsHoneypot(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			srv := newFilterPanelServer(t, honeypotFirst)
-			b := browser.NewBrowser(true)
+			b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 			defer b.Close()
 			page := b.NewPage()
 			defer page.Close()
@@ -156,7 +156,7 @@ func TestFindFilterOptionSkipsHoneypot(t *testing.T) {
 
 	t.Run("找不到的组和选项给出明确错误", func(t *testing.T) {
 		srv := newFilterPanelServer(t, true)
-		b := browser.NewBrowser(true)
+		b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 		defer b.Close()
 		page := b.NewPage()
 		defer page.Close()
@@ -177,7 +177,7 @@ func TestFindFilterOptionSkipsHoneypot(t *testing.T) {
 			fmt.Fprintf(w, fakeFilterPanel, unlabeled+fakeGroup("排序依据", []string{"综合", "最新"}, "综合", true))
 		}))
 		defer srv.Close()
-		b := browser.NewBrowser(true)
+		b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 		defer b.Close()
 		page := b.NewPage()
 		defer page.Close()
@@ -196,7 +196,7 @@ func TestFindFilterOptionSkipsHoneypot(t *testing.T) {
 			fmt.Fprintf(w, fakeFilterPanel, hidden)
 		}))
 		defer srv.Close()
-		b := browser.NewBrowser(true)
+		b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 		defer b.Close()
 		page := b.NewPage()
 		defer page.Close()
@@ -214,7 +214,7 @@ func TestFindFilterOptionSkipsHoneypot(t *testing.T) {
 			fmt.Fprintf(w, fakeFilterPanel, decoyOnly)
 		}))
 		defer srv.Close()
-		b := browser.NewBrowser(true)
+		b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 		defer b.Close()
 		page := b.NewPage()
 		defer page.Close()
@@ -251,7 +251,7 @@ func newSearchStatePage(t *testing.T, mode string) (*rod.Page, func()) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprintf(w, fakeSearchState, mode)
 	}))
-	b := browser.NewBrowser(true)
+	b := browser.NewBrowser(true, browser.WithBinPath(isolatedFixtureChrome(t)))
 	page := b.NewPage()
 	page.MustNavigate(srv.URL).MustWaitLoad()
 	return page, func() {
@@ -446,4 +446,37 @@ function pick(group, option) {
 			require.Equal(t, tc.wantClicks, page.MustEval(`() => clicks.join(',')`).String())
 		})
 	}
+}
+
+func TestSearchMostCommentsAndWeekPreserveBothFilters(t *testing.T) {
+	page := navigationFixturePage(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<!doctype html><div class="filter">筛选</div>
+<div class="filter-panel">
+<div class="filters"><span>排序依据</span><div class="tags" onclick="pick(0,3)">最多评论</div></div>
+<div class="filters"><span>发布时间</span><div class="tags" onclick="pick(2,2)">一周内</div></div>
+</div>
+<script>
+const notes = (prefix) => Array.from({length:12}, (_,i) => ({id: prefix+'-'+i, noteCard:{type:'normal'}}));
+const active = [0,0,0];
+const search = {activeFilters:{value:active}, state:{value:'success'}, feeds:{value:notes('unfiltered')}};
+window.__INITIAL_STATE__ = {search};
+function pick(group, option) {
+  active[group] = option;
+  search.feeds.value = notes(active[0] === 3 && active[2] === 2 ? 'both' : 'one');
+}
+</script>`)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	keyword := "亚马逊卖家 算利润 亏钱"
+	feeds, err := NewSearchAction(page).Search(ctx, keyword, 12, FilterOption{SortBy: "最多评论", PublishTime: "一周内"})
+	require.NoError(t, err)
+	require.Len(t, feeds, 12)
+	require.Equal(t, "both-0", feeds[0].ID)
+	require.True(t, IsSearchNote(feeds[0]))
+
+	feeds, err = NewSearchAction(page).Search(ctx, keyword, 12)
+	require.NoError(t, err)
+	require.Len(t, feeds, 12)
+	require.Equal(t, "unfiltered-0", feeds[0].ID)
 }

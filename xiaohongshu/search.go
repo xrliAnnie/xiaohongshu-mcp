@@ -131,33 +131,54 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 	}
 	collectionWithDate := moveCollectionSortAfterDate(pending)
 
+	trace := SearchTraceFrom(ctx)
+	trace.Filters(pending, limit)
 	page := s.page.Context(ctx).Timeout(60 * time.Second)
 	defer page.CancelTimeout()
-
-	if err := page.Navigate(makeSearchURL(keyword)); err != nil {
-		return nil, browserStepError(s.page, "打开搜索页", err)
+	step := "打开搜索页"
+	stepError := func(err error) error {
+		trace.Fail(err)
+		return browserStepErrorWithTrace(s.page, trace, step, err, nil)
 	}
+
+	trace.Step(step)
+	if err := ctx.Err(); err != nil {
+		return nil, stepError(err)
+	}
+	if err := page.Navigate(makeSearchURL(keyword)); err != nil {
+		return nil, stepError(err)
+	}
+	step = "等待当前搜索结果"
+	trace.Step(step)
 	if err := page.Wait(rod.Eval(searchReadyJS, keyword)); err != nil {
-		return nil, browserStepError(s.page, "等待当前搜索结果", err)
+		return nil, stepError(err)
 	}
 
 	if len(pending) > 0 {
+		step = "等待筛选按钮"
+		trace.Step(step)
 		filterButton, err := page.Element("div.filter")
 		if err != nil {
-			return nil, browserStepError(s.page, "等待筛选按钮", err)
+			return nil, stepError(err)
 		}
+		step = "展开筛选面板"
+		trace.Step(step)
 		if err := filterButton.Hover(); err != nil {
-			return nil, browserStepError(s.page, "展开筛选面板", err)
+			return nil, stepError(err)
 		}
+		step = "等待筛选面板"
+		trace.Step(step)
 		if err := page.Wait(rod.Eval(`() => document.querySelector('div.filter-panel') !== null`)); err != nil {
-			return nil, browserStepError(s.page, "等待筛选面板", err)
+			return nil, stepError(err)
 		}
 
 		var confirmed [][2]int
 		for _, pf := range pending {
+			step = "查找筛选选项"
+			trace.Step(step)
 			option, err := findFilterOption(page, pf)
 			if err != nil {
-				return nil, browserStepError(s.page, "查找筛选选项", err)
+				return nil, stepError(err)
 			}
 			diagnose := collectionWithDate || pf.option == collectionSortOption
 			var before filterStoreSnapshot
@@ -169,21 +190,29 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 
 			// 每点一项都等页面确认这一项已生效、结果加载完成，再点下一项：
 			// 站点点完先清空 feeds 再灌入新数据，连点会让下一次点击落在重排中的面板上。
-			if err := option.Click(proto.InputMouseButtonLeft, 1); err != nil {
-				return nil, browserStepError(s.page, "点击筛选选项「"+pf.option+"」", err)
+			step = "点击筛选选项「" + pf.option + "」"
+			trace.Step(step)
+			if err := ctx.Err(); err != nil {
+				return nil, stepError(err)
 			}
+			if err := option.Click(proto.InputMouseButtonLeft, 1); err != nil {
+				return nil, stepError(err)
+			}
+			step = "等待筛选「" + pf.option + "」生效"
+			trace.Step(step)
 			if err := waitFilterApplied(page, pf.groupIdx, pf.optionIdx, filterResultTimeout, confirmed...); err != nil {
-				step := "等待筛选「" + pf.option + "」生效"
+				trace.Fail(err)
 				if !diagnose {
-					return nil, browserStepError(s.page, step, err)
+					return nil, stepError(err)
 				}
-				diagnostics := filterSelectionDiagnostics(s.page, pf, before)
-				logrus.WithFields(logrus.Fields{
-					"filter_group":       pf.group,
-					"filter_option":      pf.option,
-					"filter_diagnostics": diagnostics,
-				}).Warn("Rednote 收藏排序相关筛选等待未完成")
-				return nil, fmt.Errorf("%w (%s)", browserStepError(s.page, step, err), diagnostics)
+				return nil, browserStepErrorWithTrace(s.page, trace, step, err, func(probe context.Context) string {
+					diagnostics := filterSelectionDiagnosticsWithContext(probe, s.page, pf, before)
+					logrus.WithFields(logrus.Fields{
+						"filter_group": pf.group, "filter_option": pf.option,
+						"filter_diagnostics": diagnostics, "search_seq": trace.ID(),
+					}).Warn("Rednote 收藏排序相关筛选等待未完成")
+					return diagnostics
+				})
 			}
 			if collectionWithDate {
 				confirmed = append(confirmed, [2]int{pf.groupIdx, pf.optionIdx})
@@ -191,9 +220,11 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 		}
 	}
 
+	step = "读取搜索结果"
+	trace.Step(step)
 	value, err := page.Eval(readFeedsJS)
 	if err != nil {
-		return nil, browserStepError(s.page, "读取搜索结果", err)
+		return nil, stepError(err)
 	}
 	result := value.Value.String()
 
@@ -208,12 +239,14 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 
 	// 根据 limit 截断或翻页加载更多结果
 	if limit > 0 {
-		if len(feeds) >= limit {
-			return feeds[:limit], nil
+		if len(feeds) < limit {
+			return scrollAndCollectFeeds(ctx, page, feeds, limit)
 		}
-		feeds = scrollAndCollectFeeds(page, feeds, limit)
+		feeds = feeds[:limit]
 	}
-
+	if err := ctx.Err(); err != nil {
+		return nil, stepError(err)
+	}
 	return feeds, nil
 }
 

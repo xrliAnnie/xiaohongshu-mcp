@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
+	"sync/atomic"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sirupsen/logrus"
+	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 )
 
 // Helper functions for annotation pointers
@@ -183,6 +188,109 @@ func withPanicRecovery[T any](
 	}
 }
 
+const searchResponseBudget = 110 * time.Second
+
+type searchExecutionKey struct{}
+
+type searchExecution struct {
+	limited atomic.Pointer[ReadLimitError]
+}
+
+// Bind this tool invocation to both the SDK context and its own HTTP POST.
+func (s *AppServer) callSearchFeeds(ctx context.Context, req *mcp.CallToolRequest, args SearchFeedsArgs) (*mcp.CallToolResult, any, error) {
+	started := time.Now()
+	var postID uint64
+	var post context.Context
+	if req != nil && req.Extra != nil {
+		id := req.Extra.Header.Get(searchPOSTHeader)
+		if id != "" {
+			postID, _ = strconv.ParseUint(id, 10, 64)
+			if entry, ok := s.posts.Load(id); ok {
+				lifetime := entry.(searchPOSTLifetime)
+				started, post = lifetime.started, lifetime.ctx
+			} else {
+				disconnected, cancel := context.WithCancel(context.Background())
+				cancel()
+				post = disconnected
+			}
+		}
+	}
+	deadline := started.Add(searchResponseBudget)
+	operation, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if post != nil {
+		stop := context.AfterFunc(post, cancel)
+		defer stop()
+		if post.Err() != nil {
+			cancel()
+		}
+	}
+
+	trace := xiaohongshu.NewSearchTrace(postID, s.searchSequence.Add(1), started)
+	run := &searchExecution{}
+	operation = context.WithValue(trace.Context(operation), searchExecutionKey{}, run)
+	failure := func() (*mcp.CallToolResult, any, error) {
+		limited := run.limited.Load()
+		if limited != nil {
+			trace.Log("response", "read_limited")
+			return searchToolError(limited.Error()), nil, nil
+		}
+		if end, ok := operation.Deadline(); errors.Is(operation.Err(), context.DeadlineExceeded) || (operation.Err() == nil && ok && !time.Now().Before(end)) {
+			return searchToolError("搜索超时：" + trace.ResponseFailure("timeout")), nil, nil
+		}
+		return searchToolError("搜索已取消：" + trace.ResponseFailure("canceled")), nil, nil
+	}
+	expired := func() bool {
+		if post != nil && post.Err() != nil {
+			cancel()
+		}
+		if end, ok := operation.Deadline(); ok && !time.Now().Before(end) {
+			// WithDeadline's timer may be runnable but not scheduled yet.
+			return true
+		}
+		return operation.Err() != nil
+	}
+	if expired() {
+		return failure()
+	}
+
+	type reply struct {
+		result *mcp.CallToolResult
+		err    error
+	}
+	done := make(chan reply, 1)
+	work := withPanicRecovery("search_feeds", func(ctx context.Context, _ *mcp.CallToolRequest, args SearchFeedsArgs) (*mcp.CallToolResult, any, error) {
+		return convertToMCPResult(s.handleSearchFeeds(ctx, args)), nil, nil
+	})
+	go func() {
+		result, _, err := work(operation, req, args)
+		done <- reply{result, err}
+	}()
+	select {
+	case <-operation.Done():
+		return failure()
+	case response := <-done:
+		if expired() {
+			return failure()
+		}
+		outcome := "success"
+		if response.err != nil || response.result.IsError {
+			outcome = "error"
+			if run.limited.Load() != nil {
+				outcome = "read_limited"
+			} else if trace.TimedOut() {
+				outcome = "timeout"
+			}
+		}
+		trace.Log("response", outcome)
+		return response.result, nil, response.err
+	}
+}
+
+func searchToolError(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
+}
+
 // registerTools 注册所有 MCP 工具
 func registerTools(server *mcp.Server, appServer *AppServer) {
 	// 工具 1: 检查登录状态
@@ -286,10 +394,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 				ReadOnlyHint: true,
 			},
 		},
-		withPanicRecovery("search_feeds", func(ctx context.Context, req *mcp.CallToolRequest, args SearchFeedsArgs) (*mcp.CallToolResult, any, error) {
-			result := appServer.handleSearchFeeds(ctx, args)
-			return convertToMCPResult(result), nil, nil
-		}),
+		appServer.callSearchFeeds,
 	)
 
 	// 工具 7: 获取Feed详情

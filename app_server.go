@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,6 +23,9 @@ type AppServer struct {
 	writeToken         string      // 空表示不开写操作
 	router             *gin.Engine
 	httpServer         *http.Server
+	postSequence       atomic.Uint64
+	searchSequence     atomic.Uint64
+	posts              sync.Map // decimal sequence -> searchPOSTLifetime
 }
 
 // NewAppServer 创建新的应用服务器实例
