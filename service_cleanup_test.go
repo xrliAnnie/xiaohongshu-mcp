@@ -225,23 +225,42 @@ func blankPage(w http.ResponseWriter, _ *http.Request) {
 }
 
 func TestSearchRendererCrashEndsReadImmediately(t *testing.T) {
-	site, pidFile := searchBrowserFixture(t, blankPage)
+	inFlight := make(chan struct{}, 1)
+	site, pidFile := searchBrowserFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/in-flight" {
+			inFlight <- struct{}{}
+			return
+		}
+		blankPage(w, r)
+	})
 	logs := captureLogs(t)
 	gate, _ := newTestGate(t, DefaultReadLimits(), 0)
 	svc := &XiaohongshuService{reads: gate}
 	trace := xiaohongshu.NewSearchTrace(0, 1, time.Now())
+	run := &searchExecution{}
+	ctx := context.WithValue(trace.Context(context.Background()), searchExecutionKey{}, run)
 	var crashedAt time.Time
 
-	err := svc.readPage(trace.Context(context.Background()), 90*time.Second, func(_ context.Context, page *rod.Page) error {
+	err := svc.readPage(ctx, 90*time.Second, func(_ context.Context, page *rod.Page) error {
 		if err := page.Navigate(site); err != nil {
 			return err
 		}
 		trace.Step("查找筛选选项")
-		crashedAt = time.Now()
-		crashRenderer(page)
+		crashed := make(chan struct{})
+		go func() {
+			defer close(crashed)
+			select {
+			case <-inFlight: // 脚本已经在页面里等回复
+				crashedAt = time.Now()
+				crashRenderer(page)
+			case <-time.After(10 * time.Second):
+			}
+		}()
 		own := page.Timeout(60 * time.Second)
 		defer own.CancelTimeout()
-		if _, err := own.Eval(`() => 1`); err != nil {
+		_, err := own.Eval(`() => new Promise(() => { fetch('/in-flight') })`)
+		<-crashed
+		if err != nil {
 			return fmt.Errorf("查找筛选选项: %w", err)
 		}
 		return nil
@@ -251,6 +270,7 @@ func TestSearchRendererCrashEndsReadImmediately(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, strings.HasPrefix(err.Error(), "页面渲染进程崩溃: 查找筛选选项"), err.Error())
 	require.True(t, rendererCrashLogged(logs))
+	require.True(t, run.crashed.Load(), "MCP reply must see the crash")
 	lines := chromiumDiagnostics(logs)
 	require.Len(t, lines, 1)
 	t.Log(lines[0]) // 记录真 Chromium 崩溃时写了什么，不作判据
@@ -317,6 +337,34 @@ func TestSearchResultKeptWhenRendererCrashesAfterRead(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Empty(t, chromiumDiagnostics(logs), "successful reads do not log Chromium errors")
+	requireSearchReleased(t, gate, pidFile)
+}
+
+// 崩溃原因只包 fn 自己的错误：fn 成功后收尾出错，收尾错误保持原样。
+func TestSearchCleanupErrorAfterSuccessfulReadKeepsItsMessage(t *testing.T) {
+	site, pidFile := searchBrowserFixture(t, blankPage)
+	logs := captureLogs(t)
+	gate, _ := newTestGate(t, DefaultReadLimits(), 0)
+	svc := &XiaohongshuService{reads: gate}
+	trace := xiaohongshu.NewSearchTrace(0, 1, time.Now())
+
+	err := svc.readPage(trace.Context(context.Background()), 90*time.Second, func(_ context.Context, page *rod.Page) error {
+		if err := page.Navigate(site); err != nil {
+			return err
+		}
+		crashRenderer(page)
+		waitFor(t, "renderer crash event", func() bool { return rendererCrashLogged(logs) })
+		owner := page.Browser().Context(context.Background()) // 读取的 ctx 已随崩溃取消
+		_ = (proto.BrowserClose{}).Call(owner)                // 让随后的关页面失败
+		waitFor(t, "browser CDP stopped", func() bool {
+			_, err := (proto.BrowserGetVersion{}).Call(owner)
+			return err != nil
+		})
+		return nil
+	})
+
+	require.ErrorContains(t, err, "关闭搜索页面")
+	require.NotContains(t, err.Error(), "页面渲染进程崩溃")
 	requireSearchReleased(t, gate, pidFile)
 }
 

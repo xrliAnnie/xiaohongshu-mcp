@@ -111,7 +111,9 @@ func (e ChromiumErrors) Error() string { return "chromium_errors=" + string(e) }
 func (b *SearchBrowser) ChromiumErrors() ChromiumErrors { return b.chromiumErrors }
 
 // Chromium 的报错直接写进本次临时资料目录里的这个文件，随目录一起删除。
-const chromiumLogName, chromiumLogTail = "chromium-stderr.log", 64 << 10
+const chromiumLogTail = 64 << 10
+
+var chromiumLogName = "chromium-stderr.log" // 变量只为测试能让建文件失败
 
 // 日志行头是 [进程:线程:时间:级别:源文件(行号)]。只取级别、文件名和行号；
 // 消息正文和目录可能带网址、搜索词、本机路径，一律不留。
@@ -204,13 +206,12 @@ func NewSearchBrowser(ctx context.Context, headless bool, diagnosticAndFence tim
 	lifetime, interrupt := context.WithCancel(context.WithoutCancel(ctx))
 	owner := &SearchBrowser{profile: profile, cancel: interrupt, exited: make(chan struct{}), watchDone: make(chan struct{})}
 	cmd := exec.CommandContext(lifetime, bin, l.UserDataDir(profile).FormatArgs()...)
-	// 必须是 *os.File：走管道时 Wait 要等继承了 stderr 的子进程，名额会交不回去。
-	stderr, err := os.OpenFile(filepath.Join(profile, chromiumLogName), os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		interrupt()
-		return nil, errors.Join(err, os.RemoveAll(profile))
+	// 只用来记日志：建不出来就不收报错，搜索照常。必须是 *os.File，走管道时 Wait 要等
+	// 继承了 stderr 的子进程，名额会交不回去。
+	stderr, stderrErr := os.OpenFile(filepath.Join(profile, chromiumLogName), os.O_CREATE|os.O_WRONLY, 0600)
+	if stderrErr == nil {
+		cmd.Stderr = stderr
 	}
-	cmd.Stderr = stderr
 	err = cmd.Start()
 	_ = stderr.Close() // 之后只有 Chromium 持有
 	if err != nil {

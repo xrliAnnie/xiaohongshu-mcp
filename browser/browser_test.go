@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -109,4 +112,26 @@ func TestChromiumErrorsKeepsOnlyLevelAndSourceLine(t *testing.T) {
 		"ERROR:render_7.cc(70),ERROR:render_8.cc(80),ERROR:render_9.cc(90),FATAL:gpu.cc(7)", chromiumErrors([]byte(log.String())))
 	require.Equal(t, "none", chromiumErrors([]byte("[1:2:1222/010203.000001:INFO:info.cc(1)] x\n")))
 	require.Equal(t, "none", chromiumErrors(nil))
+}
+
+// 报错文件只用来记日志：建不出来时浏览器照常启动。
+func TestSearchBrowserStartsWithoutErrorLogFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("COOKIES_PATH", filepath.Join(dir, "missing.json"))
+	t.Setenv("XHS_PROXY", "")
+	old := chromiumLogName
+	chromiumLogName = "no-such-dir/chromium-stderr.log"
+	t.Cleanup(func() { chromiumLogName = old })
+	started := filepath.Join(dir, "started")
+	bin := filepath.Join(dir, "fixture-browser")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\n: > '"+started+"'\nexit 1\n"), 0700))
+
+	_, err := NewSearchBrowser(context.Background(), true, time.Second, WithBinPath(bin))
+	require.FileExists(t, started)
+	require.ErrorContains(t, err, "浏览器在调试端口就绪前退出")
+	require.ErrorContains(t, err, "chromium_errors=unreadable")
 }

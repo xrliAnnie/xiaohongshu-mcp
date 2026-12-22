@@ -668,12 +668,14 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 		once    sync.Once
 		limited atomic.Pointer[ReadLimitError]
 		crashed atomic.Bool
+		// readFailed 只看读取本身的结果，不算之后的收尾错误。
+		readFailed bool
 	)
 	// Flush, close the page, stop the browser, join the listener, settle the
 	// result, and only then release the read slot.
 	defer func() {
 		recovered := recover()
-		if err != nil && crashed.Load() {
+		if readFailed && crashed.Load() {
 			err = fmt.Errorf("页面渲染进程崩溃: %w", err)
 		}
 		err = settleRead(limited.Load(), recovered, err) // 限流原因仍排第一
@@ -774,6 +776,7 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 			trace.Fail(errors.New("read panic"))
 			panic(p)
 		}
+		readFailed = err != nil
 		trace.Fail(err)
 	}()
 
