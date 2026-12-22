@@ -11,6 +11,17 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// ErrRendererCrashed 是页面渲染进程崩溃时取消本次读取的原因（context.Cause）。
+var ErrRendererCrashed = errors.New("页面渲染进程崩溃")
+
+// callerErr 是调用方自己的取消或期限。渲染进程崩溃引起的取消不算：已经读到的数据照常返回。
+func callerErr(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), ErrRendererCrashed) {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // scrollAndCollectFeeds 滚动页面加载更多搜索结果，按 Feed.ID 去重
 func scrollAndCollectFeeds(ctx context.Context, page *rod.Page, initialFeeds []Feed, limit int) ([]Feed, error) {
 	trace := SearchTraceFrom(ctx)
@@ -25,9 +36,11 @@ func scrollAndCollectFeeds(ctx context.Context, page *rod.Page, initialFeeds []F
 	}
 
 	stop := func(step string, err error) ([]Feed, error) {
-		if callerErr := ctx.Err(); callerErr != nil {
-			err = callerErr
-		} else if errors.Is(err, context.DeadlineExceeded) && slices.ContainsFunc(allFeeds, IsSearchNote) {
+		crashed := errors.Is(context.Cause(ctx), ErrRendererCrashed)
+		if caller := callerErr(ctx); caller != nil {
+			err = caller
+		} else if (crashed || errors.Is(err, context.DeadlineExceeded)) && slices.ContainsFunc(allFeeds, IsSearchNote) {
+			// 内层超时或渲染进程崩溃：已拿到的真实笔记按部分结果返回，沿用同一个部分结果标记。
 			trace.Log("pagination", "inner_timeout_partial")
 			return allFeeds, nil
 		}
@@ -99,7 +112,7 @@ func scrollAndCollectFeeds(ctx context.Context, page *rod.Page, initialFeeds []F
 		logrus.Infof("翻页: 本次新增 %d 条, 总计 %d/%d", newCount, len(allFeeds), limit)
 	}
 
-	if err := ctx.Err(); err != nil {
+	if err := callerErr(ctx); err != nil {
 		return stop("翻页结束", err)
 	}
 	if len(allFeeds) > limit {

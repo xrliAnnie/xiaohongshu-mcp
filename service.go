@@ -661,8 +661,8 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 
 	budget, cancelBudget := context.WithTimeout(ctx, timeout)
 	defer cancelBudget()
-	ctx, cancel := context.WithCancel(budget)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(budget)
+	defer cancel(nil)
 
 	var (
 		once    sync.Once
@@ -754,7 +754,7 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 				run.crashed.Store(true)
 			}
 			trace.Log("renderer", "crashed")
-			cancel()
+			cancel(xiaohongshu.ErrRendererCrashed)
 		}
 	}
 	watch = watchPlatformLimit(ctx, page, func(status int) {
@@ -764,7 +764,7 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 			if run, ok := ctx.Value(searchExecutionKey{}).(*searchExecution); ok {
 				run.limited.Store(reason)
 			}
-			cancel()
+			cancel(nil)
 		})
 	}, onCrash)
 	defer func() {

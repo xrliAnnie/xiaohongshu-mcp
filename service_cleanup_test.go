@@ -368,6 +368,98 @@ func TestSearchCleanupErrorAfterSuccessfulReadKeepsItsMessage(t *testing.T) {
 	requireSearchReleased(t, gate, pidFile)
 }
 
+// killRenderers 像系统内存不足那样直接杀掉本用例浏览器自己的渲染进程。
+func killRenderers(page *rod.Page) {
+	info, err := proto.SystemInfoGetProcessInfo{}.Call(page.Browser().Context(context.Background()))
+	if err != nil {
+		return // 没杀掉时用例会因为没有崩溃日志而失败
+	}
+	for _, process := range info.ProcessInfo {
+		if process.Type != "renderer" {
+			continue
+		}
+		if renderer, err := os.FindProcess(process.ID); err == nil {
+			_ = renderer.Kill()
+		}
+	}
+}
+
+func partialPaginationLogged(logs *logtest.Hook) bool {
+	for _, entry := range logs.AllEntries() {
+		if entry.Data["event"] == "pagination" && entry.Data["outcome"] == "inner_timeout_partial" {
+			return true
+		}
+	}
+	return false
+}
+
+// 翻页中渲染进程没了：已经拿到的真实笔记按部分结果返回（和内层超时一样），没有真实笔记才算失败。
+func TestSearchKeepsNotesWhenRendererDiesDuringPagination(t *testing.T) {
+	const notes = `Array.from({length:6}, (_,i) => ({id:'note-'+i, noteCard:{type:'normal'}}))`
+	for _, tc := range []struct {
+		name, feeds, scroll string
+		die                 func(*rod.Page)
+		want                int
+	}{
+		{"killed while waiting for the next batch", notes, "undefined", killRenderers, 6},
+		{"crashed while a page call is waiting", notes, "new Promise(() => {})", crashRenderer, 6},
+		{"killed before any real note", `[{id:'related-query'}]`, "undefined", killRenderers, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scrolled := make(chan struct{}, 1)
+			_, pidFile := searchBrowserFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/scrolled" {
+					select {
+					case scrolled <- struct{}{}:
+					default:
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				fmt.Fprintf(w, `<!doctype html><script>
+window.__INITIAL_STATE__ = {search: {state: {value: 'success'}, feeds: {value: %s}}};
+window.scrollBy = () => { fetch('/scrolled'); return %s; };
+</script>`, tc.feeds, tc.scroll)
+			})
+			logs := captureLogs(t)
+			gate, _ := newTestGate(t, DefaultReadLimits(), 0)
+			svc := &XiaohongshuService{reads: gate}
+			trace := xiaohongshu.NewSearchTrace(0, 1, time.Now())
+			var diedAt time.Time
+			var feeds []xiaohongshu.Feed
+
+			err := svc.readPage(trace.Context(context.Background()), 90*time.Second, func(ctx context.Context, page *rod.Page) (err error) {
+				died := make(chan struct{})
+				go func() {
+					defer close(died)
+					select {
+					case <-scrolled: // 首批已读到，正在翻页
+						diedAt = time.Now()
+						tc.die(page)
+					case <-time.After(20 * time.Second):
+					}
+				}()
+				feeds, err = xiaohongshu.NewSearchAction(page).Search(ctx, "fixture", 12)
+				<-died
+				return err
+			})
+
+			require.True(t, rendererCrashLogged(logs))
+			require.Less(t, time.Since(diedAt), 10*time.Second)
+			require.Len(t, feeds, tc.want)
+			require.Equal(t, tc.want > 0, partialPaginationLogged(logs))
+			if tc.want > 0 {
+				require.NoError(t, err)
+				require.Equal(t, "note-0", feeds[0].ID)
+				require.Empty(t, chromiumDiagnostics(logs))
+			} else {
+				require.ErrorContains(t, err, "页面渲染进程崩溃: ")
+			}
+			requireSearchReleased(t, gate, pidFile)
+		})
+	}
+}
+
 // 假 Chromium 写几行报错、留一个子进程占着 stderr 后退出：走管道的话 Wait 要等子进程。
 func TestSearchBrowserStartupFailureReportsChromiumErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
