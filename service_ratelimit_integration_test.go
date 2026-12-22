@@ -174,7 +174,7 @@ func TestWatchPlatformLimitProcessesPendingEventsBeforeItStops(t *testing.T) {
 		if calls.Add(1) == 1 {
 			time.Sleep(500 * time.Millisecond) // 慢消费者：后面的事件在管线里排队
 		}
-	})
+	}, nil)
 
 	page.MustEval(`() => { fetch('/a'); fetch('/b'); }`)
 	waitFor(t, "站点回了两个 461", func() bool { return served.Load() == 2 })

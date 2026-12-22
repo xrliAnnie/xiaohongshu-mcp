@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -91,12 +93,54 @@ func NewBrowser(headless bool, options ...Option) *headless_browser.Browser {
 
 // SearchBrowser owns the process handle and the CDP connection for one search.
 type SearchBrowser struct {
-	browser   *rod.Browser
-	profile   string
-	cancel    context.CancelFunc
-	exited    chan struct{}
-	watchDone chan struct{}
-	waitErr   error // published by exited
+	browser        *rod.Browser
+	profile        string
+	cancel         context.CancelFunc
+	exited         chan struct{}
+	watchDone      chan struct{}
+	waitErr        error          // published by exited
+	chromiumErrors ChromiumErrors // 进程退出后由 wait 读出
+}
+
+// ChromiumErrors 是 Chromium 自己报过的 ERROR / FATAL 位置；启动失败时附在返回的错误后面。
+type ChromiumErrors string
+
+func (e ChromiumErrors) Error() string { return "chromium_errors=" + string(e) }
+
+// ChromiumErrors 在 Close 之后返回本次浏览器报过的错误位置。
+func (b *SearchBrowser) ChromiumErrors() ChromiumErrors { return b.chromiumErrors }
+
+// Chromium 的报错直接写进本次临时资料目录里的这个文件，随目录一起删除。
+const chromiumLogName, chromiumLogTail = "chromium-stderr.log", 64 << 10
+
+// 日志行头是 [进程:线程:时间:级别:源文件(行号)]。只取级别、文件名和行号；
+// 消息正文和目录可能带网址、搜索词、本机路径，一律不留。
+var chromiumErrorLine = regexp.MustCompile(`(?m)^\[[^\]\n]*:(ERROR|FATAL):(?:[^\]\n]*/)?([A-Za-z0-9_.-]+\.(?:cc|cpp|c|h|mm|m)\(\d+\))\]`)
+
+// chromiumErrors 整理日志尾部，最多留最后 8 条。
+func chromiumErrors(log []byte) string {
+	var found []string
+	for _, match := range chromiumErrorLine.FindAllSubmatch(log, -1) {
+		found = append(found, string(match[1])+":"+string(match[2]))
+	}
+	if len(found) == 0 {
+		return "none"
+	}
+	return strings.Join(found[max(0, len(found)-8):], ",")
+}
+
+func readChromiumErrors(path string) ChromiumErrors {
+	file, err := os.Open(path)
+	if err != nil {
+		return "unreadable"
+	}
+	defer file.Close()
+	_, _ = file.Seek(-chromiumLogTail, io.SeekEnd) // 文件不足 64 KiB 时报错、位置不动，从头读
+	data, err := io.ReadAll(io.LimitReader(file, chromiumLogTail))
+	if err != nil {
+		return "unreadable"
+	}
+	return ChromiumErrors(chromiumErrors(data))
 }
 
 // This is headless_browser v0.3.0's existing launcher recipe. Keep the process
@@ -104,7 +148,7 @@ type SearchBrowser struct {
 // in the leakless handshake or uncancellable /json/version request.
 func searchLauncher(ctx context.Context, cfg headless_browser.Config) *launcher.Launcher {
 	l := launcher.New().Context(ctx).
-		Headless(cfg.Headless).
+		HeadlessNew(cfg.Headless). // 新版无头和有头是同一套浏览器代码
 		Set("--no-sandbox").
 		Set("user-agent", cfg.UserAgent).
 		RemoteDebuggingPort(0)
@@ -160,7 +204,16 @@ func NewSearchBrowser(ctx context.Context, headless bool, diagnosticAndFence tim
 	lifetime, interrupt := context.WithCancel(context.WithoutCancel(ctx))
 	owner := &SearchBrowser{profile: profile, cancel: interrupt, exited: make(chan struct{}), watchDone: make(chan struct{})}
 	cmd := exec.CommandContext(lifetime, bin, l.UserDataDir(profile).FormatArgs()...)
-	if err := cmd.Start(); err != nil {
+	// 必须是 *os.File：走管道时 Wait 要等继承了 stderr 的子进程，名额会交不回去。
+	stderr, err := os.OpenFile(filepath.Join(profile, chromiumLogName), os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		interrupt()
+		return nil, errors.Join(err, os.RemoveAll(profile))
+	}
+	cmd.Stderr = stderr
+	err = cmd.Start()
+	_ = stderr.Close() // 之后只有 Chromium 持有
+	if err != nil {
 		interrupt()
 		return nil, errors.Join(err, os.RemoveAll(profile))
 	}
@@ -187,7 +240,7 @@ func NewSearchBrowser(ctx context.Context, headless bool, diagnosticAndFence tim
 		if browser == nil {
 			interrupt()
 			_, cleanupErr := owner.wait()
-			err = errors.Join(err, cleanupErr)
+			err = errors.Join(err, owner.chromiumErrors, cleanupErr)
 		}
 	}()
 
@@ -297,6 +350,7 @@ func (b *SearchBrowser) wait() (waitErr, cleanupErr error) {
 	<-b.exited
 	b.cancel()
 	<-b.watchDone
+	b.chromiumErrors = readChromiumErrors(filepath.Join(b.profile, chromiumLogName))
 	// An interrupted process has still been reaped. A graceful abnormal
 	// exit is reported instead of returning data from an incomplete read.
 	return b.waitErr, os.RemoveAll(b.profile)

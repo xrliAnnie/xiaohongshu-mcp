@@ -29,6 +29,7 @@ type platformWatch struct {
 }
 
 // watchPlatformLimit 开始监听页面的网络响应：站点自己的域出现 461/429 时调 onLimit(状态码)。
+// onCrash 非 nil 时，同一个监听里渲染进程崩溃会调它（只有搜索传）。
 // 必须在页面开始导航之前调用，否则会漏掉最早的请求。读完后依次调 stop（冲刷并取消监听）、
 // 关页面和浏览器、wait（等监听协程退出）。
 //
@@ -36,7 +37,7 @@ type platformWatch struct {
 // 461 事件仍要处理完。保证的范围：浏览器还活着、冲刷请求在 fenceTimeout 内回来时，stop 返回前
 // Chrome 已发出的响应事件都已处理；浏览器崩溃、DevTools 通道阻塞、冲刷请求被页面拦住时，
 // 放弃冲刷，不保证。
-func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status int)) *platformWatch {
+func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status int), onCrash func()) *platformWatch {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	w := &platformWatch{
 		page:     page.Context(context.WithoutCancel(ctx)),
@@ -47,8 +48,7 @@ func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status
 	}
 	base := configs.BaseURL()
 	var fenced sync.Once
-	// EachEvent 在这里同步打开 Network 域，返回的 wait 放到后台跑。
-	wait := page.Context(ctx).EachEvent(
+	callbacks := []any{
 		func(e *proto.NetworkResponseReceived) {
 			if e.Response != nil && isPlatformLimit(e.Response.Status, e.Response.URL, base) {
 				onLimit(e.Response.Status)
@@ -59,7 +59,12 @@ func watchPlatformLimit(ctx context.Context, page *rod.Page, onLimit func(status
 				fenced.Do(func() { close(w.fence) })
 			}
 		},
-	)
+	}
+	if onCrash != nil {
+		callbacks = append(callbacks, func(*proto.InspectorTargetCrashed) { onCrash() })
+	}
+	// EachEvent 在这里同步打开对应的域，返回的 wait 放到后台跑。
+	wait := page.Context(ctx).EachEvent(callbacks...)
 	go func() {
 		defer close(w.done)
 		wait()

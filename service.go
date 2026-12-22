@@ -649,7 +649,11 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 	if err != nil {
 		return err
 	}
+	var searchBrowser *browser.SearchBrowser // 只有搜索有
 	defer func() {
+		if err != nil && searchBrowser != nil {
+			trace.Diagnostic(searchBrowser.ChromiumErrors().Error())
+		}
 		trace.Step("交还读取名额")
 		finish()
 		trace.Log("release", "slot_released")
@@ -663,10 +667,17 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 	var (
 		once    sync.Once
 		limited atomic.Pointer[ReadLimitError]
+		crashed atomic.Bool
 	)
 	// Flush, close the page, stop the browser, join the listener, settle the
 	// result, and only then release the read slot.
-	defer func() { err = settleRead(limited.Load(), recover(), err) }()
+	defer func() {
+		recovered := recover()
+		if err != nil && crashed.Load() {
+			err = fmt.Errorf("页面渲染进程崩溃: %w", err)
+		}
+		err = settleRead(limited.Load(), recovered, err) // 限流原因仍排第一
+	}()
 
 	var watch *platformWatch
 	var flushed <-chan struct{}
@@ -689,11 +700,17 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 	} else {
 		trace.Step("启动浏览器")
 		var b *browser.SearchBrowser
-		b, err = browser.NewSearchBrowser(budget, configs.IsHeadless(), xiaohongshu.SearchDiagnosticTimeout+fenceTimeout, browser.WithBinPath(configs.GetBinPath()))
+		// 搜索固定用无头，不在屏幕上开窗口；-headless 参数只管其他读取。
+		b, err = browser.NewSearchBrowser(budget, true, xiaohongshu.SearchDiagnosticTimeout+fenceTimeout, browser.WithBinPath(configs.GetBinPath()))
 		if err != nil {
 			trace.Fail(err)
+			var tail browser.ChromiumErrors
+			if errors.As(err, &tail) {
+				trace.Diagnostic(tail.Error())
+			}
 			return fmt.Errorf("启动搜索浏览器: %w", err)
 		}
+		searchBrowser = b
 		defer func() {
 			trace.Step("关闭浏览器")
 			if closeErr := b.Close(budget, func() { trace.Step("等待浏览器退出") }); closeErr != nil {
@@ -727,6 +744,17 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 	}
 
 	trace.Step("安装限流监听")
+	var onCrash func()
+	if trace != nil {
+		onCrash = func() {
+			crashed.Store(true)
+			if run, ok := ctx.Value(searchExecutionKey{}).(*searchExecution); ok {
+				run.crashed.Store(true)
+			}
+			trace.Log("renderer", "crashed")
+			cancel()
+		}
+	}
 	watch = watchPlatformLimit(ctx, page, func(status int) {
 		once.Do(func() {
 			reason := s.reads.Limited(status)
@@ -736,7 +764,7 @@ func (s *XiaohongshuService) readPage(ctx context.Context, timeout time.Duration
 			}
 			cancel()
 		})
-	})
+	}, onCrash)
 	defer func() {
 		trace.Step("冲刷限流监听")
 		flushed = watch.stop()
