@@ -244,7 +244,7 @@ func (s *SearchAction) Search(ctx context.Context, keyword string, limit int, fi
 		}
 		feeds = feeds[:limit]
 	}
-	if err := callerErr(ctx); err != nil {
+	if _, err := readCancel(ctx); err != nil {
 		return nil, stepError(err)
 	}
 	return feeds, nil
