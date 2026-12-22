@@ -194,6 +194,7 @@ type searchExecutionKey struct{}
 
 type searchExecution struct {
 	limited atomic.Pointer[ReadLimitError]
+	crashed atomic.Bool
 }
 
 // Bind this tool invocation to both the SDK context and its own HTTP POST.
@@ -230,10 +231,14 @@ func (s *AppServer) callSearchFeeds(ctx context.Context, req *mcp.CallToolReques
 	run := &searchExecution{}
 	operation = context.WithValue(trace.Context(operation), searchExecutionKey{}, run)
 	failure := func() (*mcp.CallToolResult, any, error) {
-		limited := run.limited.Load()
-		if limited != nil {
+		// 先读崩溃、后读限流：读 limited 之前已记下的限流一定排在崩溃前面。
+		crashed := run.crashed.Load()
+		if limited := run.limited.Load(); limited != nil {
 			trace.Log("response", "read_limited")
 			return searchToolError(limited.Error()), nil, nil
+		}
+		if crashed {
+			return searchToolError("页面渲染进程崩溃：" + trace.ResponseFailure("crashed")), nil, nil
 		}
 		if end, ok := operation.Deadline(); errors.Is(operation.Err(), context.DeadlineExceeded) || (operation.Err() == nil && ok && !time.Now().Before(end)) {
 			return searchToolError("搜索超时：" + trace.ResponseFailure("timeout")), nil, nil

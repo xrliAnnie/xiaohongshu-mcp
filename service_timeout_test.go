@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/xpzouying/xiaohongshu-mcp/configs"
 	"golang.org/x/sys/unix"
@@ -469,4 +470,57 @@ func TestSearchQueuedToolErrorWithin120Seconds(t *testing.T) {
 	require.NotEmpty(t, rpc.Result.Content)
 	require.Contains(t, rpc.Result.Content[0].Text, "等前一次读取结束")
 	waitFor(t, "expired search left queue", func() bool { return queueLen(gate) == 0 })
+}
+
+// 搜索专用浏览器（新版无头）：一周内 + 最多评论返回两项都选中的 12 条，无筛选返回无筛选的 12 条。
+func TestSearchDedicatedBrowserKeepsBothFilters(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><div class="filter">筛选</div>
+<div class="filter-panel">
+<div class="filters"><span>排序依据</span><div class="tags" onclick="pick(0,3)">最多评论</div></div>
+<div class="filters"><span>发布时间</span><div class="tags" onclick="pick(2,2)">一周内</div></div>
+</div>
+<script>
+const notes = (prefix) => Array.from({length:12}, (_,i) => ({id: prefix+'-'+i, noteCard:{type:'normal'}}));
+const active = [0,0,0];
+const search = {activeFilters:{value:active}, state:{value:'success'}, feeds:{value:notes('unfiltered')}};
+window.__INITIAL_STATE__ = {search};
+function pick(group, option) {
+  active[group] = option;
+  search.feeds.value = notes(active[0] === 3 && active[2] === 2 ? 'both' : 'one');
+}
+</script>`))
+	}))
+	t.Cleanup(server.Close)
+	configureBrowserTestEnvironment(t, server.URL)
+	argsFile := filepath.Join(t.TempDir(), "args")
+	recorder := filepath.Join(t.TempDir(), "chrome")
+	require.NoError(t, os.WriteFile(recorder, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\nexec '"+configs.GetBinPath()+"' \"$@\"\n"), 0700))
+	configs.SetBinPath(recorder)
+	gate := NewReadGate(ReadLimits{HourlyMax: 5, Pause: time.Minute})
+	app := NewAppServer(&XiaohongshuService{reads: gate})
+
+	for _, tc := range []struct {
+		prefix  string
+		filters FilterOption
+	}{
+		{"both", FilterOption{SortBy: "最多评论", PublishTime: "一周内"}},
+		{"unfiltered", FilterOption{}},
+	} {
+		result, _, err := app.callSearchFeeds(context.Background(), nil,
+			SearchFeedsArgs{Keyword: "亚马逊卖家 算利润 亏钱", Filters: tc.filters, Limit: 12})
+		require.NoError(t, err)
+		text := result.Content[0].(*mcp.TextContent).Text
+		require.False(t, result.IsError, text)
+		var response FeedsListResponse
+		require.NoError(t, json.Unmarshal([]byte(text), &response))
+		require.Len(t, response.Feeds, 12)
+		for i, feed := range response.Feeds {
+			require.Equal(t, fmt.Sprintf("%s-%d", tc.prefix, i), feed.ID)
+		}
+		args, err := os.ReadFile(argsFile)
+		require.NoError(t, err)
+		require.Contains(t, strings.Split(string(args), "\n"), "--headless=new")
+	}
 }

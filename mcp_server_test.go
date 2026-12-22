@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,4 +54,42 @@ func TestSearchDirectCallerAndExistingPause(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.IsError)
 	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, limit.Error())
+}
+
+// 崩溃离 110 秒总期限很近时，回包走 failure()：限流优先，其次崩溃，最后才是超时。
+func TestSearchDeadlineResponseNamesCrashAndLimit(t *testing.T) {
+	limit := &ReadLimitError{Kind: ReadLimitPaused, Status: 461}
+	for _, tc := range []struct {
+		name             string
+		crashed, limited bool
+		want             string
+	}{
+		{"crash", true, false, "页面渲染进程崩溃："},
+		{"limit", false, true, limit.Error()},
+		{"limit and crash", true, true, limit.Error()},
+		{"neither", false, false, "搜索超时："},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate, _ := newTestGate(t, DefaultReadLimits(), 20*time.Second)
+			mustBegin(t, gate)() // 下一次读取要等间隔，闸门会带着本次搜索的 ctx 调 sleep
+			gate.sleep = func(ctx context.Context, _ time.Duration) error {
+				run := ctx.Value(searchExecutionKey{}).(*searchExecution)
+				run.crashed.Store(tc.crashed)
+				if tc.limited {
+					run.limited.Store(limit)
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			app := NewAppServer(&XiaohongshuService{reads: gate})
+			app.posts.Store("9", searchPOSTLifetime{context.Background(), time.Now().Add(time.Second - searchResponseBudget)})
+			req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: http.Header{"X-Xhs-Post": {"9"}}}}
+
+			result, _, err := app.callSearchFeeds(context.Background(), req, SearchFeedsArgs{Keyword: "fixture"})
+			require.NoError(t, err)
+			require.True(t, result.IsError)
+			text := result.Content[0].(*mcp.TextContent).Text
+			require.True(t, strings.HasPrefix(text, tc.want), text)
+		})
+	}
 }
